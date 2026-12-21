@@ -15,6 +15,10 @@ user_data/notebooks/*
 freqtrade-plot.html
 freqtrade-profit-plot.html
 freqtrade/rpc/api_server/ui/*
+!freqtrade/rpc/api_server/ui/language.js
+!freqtrade/rpc/api_server/ui/zh-common.json
+!freqtrade/rpc/api_server/ui/zh-research.json
+!freqtrade/rpc/api_server/ui/zh-trade.json
 
 # Macos related
 .DS_Store

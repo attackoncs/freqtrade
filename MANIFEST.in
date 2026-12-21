@@ -5,5 +5,7 @@ recursive-include freqtrade/templates/ *.j2 *.ipynb
 include freqtrade/exchange/binance_leverage_tiers.json
 include freqtrade/rpc/api_server/ui/fallback_file.html
 include freqtrade/rpc/api_server/ui/favicon.ico
+include freqtrade/rpc/api_server/ui/zh-*.json
+include freqtrade/rpc/api_server/ui/language.js
 
 prune tests

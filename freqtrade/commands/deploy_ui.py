@@ -3,6 +3,7 @@ from pathlib import Path
 
 import requests
 
+from freqtrade.commands.ui_language import install_ui_language
 from freqtrade.exceptions import OperationalException
 
 
@@ -52,6 +53,7 @@ def download_and_install_ui(dest_folder: Path, dl_url: str, version: str):
                     destfile.mkdir(exist_ok=True)
                 else:
                     destfile.write_bytes(x.read())
+    install_ui_language(dest_folder)
     with (dest_folder / ".uiversion").open("w") as f:
         f.write(version)
 
