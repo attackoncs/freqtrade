@@ -1492,7 +1492,8 @@ class RPC:
             buffer = bufferHandler.buffer
         records = [
             [
-                format_date(dt_from_ts(r.created)),
+                # Show log time in local timezone (e.g. Asia/Shanghai) for UI/API consumers.
+                format_date(dt_from_ts(r.created).astimezone(tzlocal())),
                 r.created * 1000,
                 r.name,
                 r.levelname,
