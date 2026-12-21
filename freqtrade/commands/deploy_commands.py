@@ -111,15 +111,32 @@ def start_install_ui(args: dict[str, Any]) -> None:
         get_ui_download_url,
         read_ui_version,
     )
+    from freqtrade.commands.ui_language import install_ui_language
 
     dest_folder = Path(__file__).parents[1] / "rpc/api_server/ui/installed/"
-    # First make sure the assets are removed.
-    dl_url, latest_version = get_ui_download_url(
-        args.get("ui_version"), args.get("ui_prerelease", False)
-    )
-
     curr_version = read_ui_version(dest_folder)
+    has_ui = (dest_folder / "index.html").is_file()
+
+    try:
+        dl_url, latest_version = get_ui_download_url(
+            args.get("ui_version"), args.get("ui_prerelease", False)
+        )
+    except Exception as exc:
+        # Offline / DNS issues: still refresh the Chinese language pack if UI exists.
+        if has_ui and not args.get("erase_ui_only"):
+            install_ui_language(dest_folder)
+            logger.warning(
+                "Could not reach GitHub to check/download FreqUI (%s). "
+                "Refreshed the local language pack for the installed UI%s.",
+                exc.__class__.__name__,
+                f" (version {curr_version})" if curr_version else "",
+            )
+            return
+        raise
+
     if curr_version == latest_version and not args.get("erase_ui_only"):
+        # Still refresh the local language pack for an already-installed UI.
+        install_ui_language(dest_folder)
         logger.info(f"UI already up-to-date, FreqUI Version {curr_version}.")
         return
 

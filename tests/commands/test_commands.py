@@ -770,6 +770,7 @@ def test_start_install_ui(mocker):
         return_value=("https://example.com/whatever", "0.0.1"),
     )
     download_mock = mocker.patch("freqtrade.commands.deploy_ui.download_and_install_ui")
+    language_mock = mocker.patch("freqtrade.commands.ui_language.install_ui_language")
     mocker.patch("freqtrade.commands.deploy_ui.read_ui_version", return_value=None)
     args = [
         "install-ui",
@@ -778,10 +779,12 @@ def test_start_install_ui(mocker):
     assert clean_mock.call_count == 1
     assert get_url_mock.call_count == 1
     assert download_mock.call_count == 1
+    assert language_mock.call_count == 0
 
     clean_mock.reset_mock()
     get_url_mock.reset_mock()
     download_mock.reset_mock()
+    language_mock.reset_mock()
 
     args = [
         "install-ui",
@@ -791,6 +794,32 @@ def test_start_install_ui(mocker):
     assert clean_mock.call_count == 1
     assert get_url_mock.call_count == 1
     assert download_mock.call_count == 0
+    assert language_mock.call_count == 0
+
+    # Same version should still refresh the local language pack.
+    clean_mock.reset_mock()
+    get_url_mock.reset_mock()
+    download_mock.reset_mock()
+    language_mock.reset_mock()
+    mocker.patch("freqtrade.commands.deploy_ui.read_ui_version", return_value="0.0.1")
+    start_install_ui(get_args(["install-ui"]))
+    assert clean_mock.call_count == 0
+    assert download_mock.call_count == 0
+    assert language_mock.call_count == 1
+
+    # Offline / DNS failure: refresh language pack if UI is already installed
+    clean_mock.reset_mock()
+    download_mock.reset_mock()
+    language_mock.reset_mock()
+    get_url_mock.side_effect = ConnectionError("dns")
+    mocker.patch("freqtrade.commands.deploy_ui.read_ui_version", return_value="0.0.1")
+    mocker.patch(
+        "freqtrade.commands.deploy_commands.Path.is_file",
+        return_value=True,
+    )
+    start_install_ui(get_args(["install-ui"]))
+    assert download_mock.call_count == 0
+    assert language_mock.call_count == 1
 
 
 def test_clean_ui_subdir(mocker, tmp_path, caplog):
