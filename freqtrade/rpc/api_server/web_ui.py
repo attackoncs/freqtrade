@@ -44,7 +44,9 @@ async def index_html(rest_of_path: str):
         # Force text/javascript for .js files - Circumvent faulty system configuration
         media_type = "application/javascript"
     if filename.is_file() and filename.is_relative_to(uibase):
-        return FileResponse(str(filename), media_type=media_type)
+        # The language bundle is regenerated in place; do not let the browser keep a stale copy.
+        headers = {"Cache-Control": "no-cache"} if filename.name == "ft-language.js" else None
+        return FileResponse(str(filename), media_type=media_type, headers=headers)
 
     index_file = uibase / "index.html"
     if not index_file.is_file():
