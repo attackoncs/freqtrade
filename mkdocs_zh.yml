@@ -37,6 +37,7 @@ nav:
     - 实用子命令: utils.md
     - 绘图: plotting.md
     - 交易所说明: exchanges.md
+    - 美股/长桥开源补充: stock-broker-opensource.md
     - 数据分析:
         - Jupyter Notebook: data-analysis.md
         - 策略分析: strategy_analysis_example.md
