@@ -23,11 +23,13 @@ router = APIRouter()
 @router.get("/strategies", response_model=StrategyListResponse, tags=["Strategy"])
 def list_strategies(config=Depends(get_config)):
     from freqtrade.resolvers.strategy_resolver import StrategyResolver
+    from freqtrade.rpc.api_server.strategy_rank import strategy_sort_key
 
     strategies = StrategyResolver.search_all_objects(
         config, False, config.get("recursive_strategy_search", False)
     )
-    strategies = sorted(strategies, key=lambda x: x["name"])
+    # FreqUI dropdown: freqtradestrategy.com Return high->low, then A-Z.
+    strategies = sorted(strategies, key=lambda x: strategy_sort_key(x["name"]))
 
     return {"strategies": [x["name"] for x in strategies]}
 
