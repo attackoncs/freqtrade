@@ -12,6 +12,7 @@ nav:
     - Freqtrade 基础: bot-basics.md
     - 配置: configuration.md
     - 策略快速入门: strategy-101.md
+    - 开源策略来源: strategy-opensource.md
     - 策略自定义: strategy-customization.md
     - 策略回调: strategy-callbacks.md
     - 止损: stoploss.md

@@ -2,7 +2,7 @@
 !!! Note
     下列项目大多非 freqtrade 团队维护，使用前请自行审慎评估。
 
-- [示例 freqtrade 策略](https://github.com/freqtrade/freqtrade-strategies/)
+- [示例 freqtrade 策略](https://github.com/freqtrade/freqtrade-strategies/)（更多来源与选型见 [开源策略来源](../strategy-opensource.md)）
 - [FrequentHippo - 模拟/实盘与回测统计](http://frequenthippo.ddns.net)（作者 hippocritical）。
 - [在线交易对列表生成器](https://remotepairlist.com/)（作者 Blood4rc）。
 - [Freqtrade 回测项目](https://strat.ninja/)（作者 Blood4rc）。

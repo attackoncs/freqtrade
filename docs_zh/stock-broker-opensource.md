@@ -90,4 +90,4 @@ Freqtrade **做不到**「一个机器人里既跑长桥美股又跑币安」。
 
 - 本仓库：[交易所说明](exchanges.md)  
 - 本仓库：[策略快速入门](strategy-101.md)  
-- 加密货币策略示例库：[freqtrade/freqtrade-strategies](https://github.com/freqtrade/freqtrade-strategies)（与长桥无关）  
+- 加密货币策略示例库与选型：[开源策略来源](strategy-opensource.md)（与长桥无关）  

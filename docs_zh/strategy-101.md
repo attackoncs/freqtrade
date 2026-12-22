@@ -46,7 +46,7 @@ dataframe['rsi'] = ta.RSI(dataframe)
 ```
 
 ??? Hint "技术分析库"
-    各库计算指标的方式不同。集成到策略前请阅读对应文档。也可参考 [Freqtrade 示例策略](https://github.com/freqtrade/freqtrade-strategies) 获取思路。
+    各库计算指标的方式不同。集成到策略前请阅读对应文档。也可参考 [Freqtrade 示例策略](https://github.com/freqtrade/freqtrade-strategies) 获取思路。开源策略仓库、横向回测与社区排行见 [开源策略来源](strategy-opensource.md)。
 
 ### 填充入场信号
 

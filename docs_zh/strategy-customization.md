@@ -11,7 +11,7 @@
 
 机器人内置默认策略文件。
 
-此外，[策略仓库](https://github.com/freqtrade/freqtrade-strategies)中还有多种策略可供参考。
+此外，[策略仓库](https://github.com/freqtrade/freqtrade-strategies)中还有多种策略可供参考；来源对照与选型说明见 [开源策略来源](strategy-opensource.md)。
 
 你多半会有自己的策略想法；本文旨在帮助把这些想法落实为可运行的策略。
 
