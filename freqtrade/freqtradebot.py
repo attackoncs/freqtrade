@@ -97,6 +97,8 @@ class FreqtradeBot(LoggingMixin):
         to get the config dict.
         """
         self.active_pair_whitelist: list[str] = []
+        # Pairlist pool before open-trade pairs are appended (market browser overlay).
+        self._pairlist_pool_snapshot: tuple[str, ...] | None = None
 
         # Init bot state
         self.state = State.STOPPED
@@ -401,6 +403,8 @@ class FreqtradeBot(LoggingMixin):
         _prev_whitelist = self.pairlists.whitelist
         self.pairlists.refresh_pairlist()
         _whitelist = self.pairlists.whitelist
+        # Snapshot pool before open-trade pairs are appended (do not mutate the list identity).
+        self._pairlist_pool_snapshot = tuple(_whitelist)
 
         if trades:
             # Extend active-pair whitelist with pairs of open trades

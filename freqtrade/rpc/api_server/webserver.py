@@ -110,6 +110,16 @@ async def lifespan(app: FastAPI):
         ApiServer._message_stream = MessageStream()
     yield
     # Shutdown logic
+    try:
+        from freqtrade.rpc.api_server.market_browser.cache import clear_all_caches
+        from freqtrade.rpc.api_server.market_browser.proxy import aclose_shared_proxies
+        from freqtrade.rpc.api_server.market_browser.service import clear_service_cache
+
+        await clear_all_caches()
+        await aclose_shared_proxies()
+        clear_service_cache()
+    except Exception:
+        logger.debug("Market browser shutdown cleanup failed", exc_info=True)
     if ApiServer._message_stream:
         ApiServer._message_stream = None
 
@@ -211,6 +221,7 @@ class ApiServer(RPCHandler):
         from freqtrade.rpc.api_server.api_webserver import router as api_webserver
         from freqtrade.rpc.api_server.api_ws import router as ws_router
         from freqtrade.rpc.api_server.deps import is_trading_mode, is_webserver_mode
+        from freqtrade.rpc.api_server.market_browser import router as api_market_browser
         from freqtrade.rpc.api_server.web_ui import router_ui
 
         app.include_router(api_v1_public, prefix="/api/v1")
@@ -225,6 +236,12 @@ class ApiServer(RPCHandler):
             api_trading,
             prefix="/api/v1",
             tags=["Trading"],
+            dependencies=[Depends(http_basic_or_jwt_token), Depends(is_trading_mode)],
+        )
+        app.include_router(
+            api_market_browser,
+            prefix="/api/v1",
+            tags=["Market-browser"],
             dependencies=[Depends(http_basic_or_jwt_token), Depends(is_trading_mode)],
         )
         app.include_router(

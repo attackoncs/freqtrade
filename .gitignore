@@ -17,6 +17,7 @@ freqtrade-profit-plot.html
 freqtrade/rpc/api_server/ui/*
 !freqtrade/rpc/api_server/ui/language.js
 !freqtrade/rpc/api_server/ui/strategy-switch.js
+!freqtrade/rpc/api_server/ui/market-selector.js
 !freqtrade/rpc/api_server/ui/zh-*.json
 
 # Macos related
@@ -124,3 +125,6 @@ target/
 !config_examples/config_freqai.example.json
 
 docker-compose-*.yml
+
+# Chromium harness local deps
+tests/rpc/node_modules/

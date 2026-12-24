@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Market Selector Chromium Harness</title>
+  <style>
+    body { font-family: sans-serif; margin: 0; }
+    #chart-host { position: relative; height: 420px; border: 1px solid #ccc; margin: 8px; }
+    /* Mirror FreqUI v3.3.1: pairs live in div[role=tabpanel] as <li button=""> */
+    #pair-sidebar { width: 160px; float: left; border-right: 1px solid #ddd; min-height: 420px; }
+    #pair-sidebar li { list-style: none; padding: 8px; cursor: pointer; border: 1px solid #eee; margin: 4px; }
+    #main { margin-left: 170px; }
+    #toolbar { padding: 8px; }
+  </style>
+</head>
+<body>
+  <div id="pair-sidebar" role="tabpanel" class="PairList">
+    <ul>
+      <li button title="BTC/USDT:USDT" data-pair="BTC/USDT:USDT">BTC/USDT:USDT</li>
+      <li button title="ETH/USDT:USDT" data-pair="ETH/USDT:USDT">ETH/USDT:USDT</li>
+    </ul>
+  </div>
+  <div id="main">
+    <div id="chart-host" class="candle-chart" style="position:relative;height:420px;border:1px solid #ccc;margin:8px">
+      <div id="toolbar" style="padding:8px">
+        <button type="button" title="Refresh chart">Refresh chart</button>
+        <span id="pair-label">BTC/USDT:USDT</span>
+      </div>
+      <canvas width="100" height="100"></canvas>
+    </div>
+  </div>
+  <div id="app"></div>
+
+  <script>
+    // ---- Test harness: mock Pinia + controllable fetch ----
+    (function () {
+      'use strict';
+      const bots = {
+        botA: {
+          botName: 'botA',
+          name: 'botA',
+          isDryRun: false,
+          botState: { dry_run: false },
+          isWebserverMode: false,
+          isBotLoggedIn: true,
+          availablePairs: ['BTC/USDT:USDT', 'ETH/USDT:USDT'],
+          selectedPair: 'BTC/USDT:USDT',
+          plotMultiPairs: ['BTC/USDT:USDT'],
+          timeframe: '1h',
+          _subs: [],
+          $subscribe(fn) {
+            this._subs.push(fn);
+            return () => {
+              this._subs = this._subs.filter((f) => f !== fn);
+            };
+          },
+          _emit() {
+            this._subs.forEach((fn) => fn({}, this));
+          },
+        },
+        botB: {
+          botName: 'botB',
+          name: 'botB',
+          isDryRun: true,
+          botState: { dry_run: true },
+          isWebserverMode: false,
+          isBotLoggedIn: true,
+          availablePairs: ['BTC/USDT:USDT'],
+          selectedPair: 'BTC/USDT:USDT',
+          plotMultiPairs: ['BTC/USDT:USDT'],
+          timeframe: '1h',
+          _subs: [],
+          $subscribe(fn) {
+            this._subs.push(fn);
+            return () => {
+              this._subs = this._subs.filter((f) => f !== fn);
+            };
+          },
+          _emit() {
+            this._subs.forEach((fn) => fn({}, this));
+          },
+        },
+      };
+
+      const botStore = {
+        selectedBot: 'botA',
+        activeBot: bots.botA,
+        botStores: bots,
+        _subs: [],
+        $subscribe(fn) {
+          this._subs.push(fn);
+          return () => {
+            this._subs = this._subs.filter((f) => f !== fn);
+          };
+        },
+        select(id) {
+          this.selectedBot = id;
+          this.activeBot = bots[id];
+          this._subs.forEach((fn) => fn({}, this));
+        },
+      };
+
+      const uiSettings = { isDarkTheme: false, multiPairSelection: false };
+      const piniaMap = new Map([
+        ['ftbot-wrapper', botStore],
+        ['uiSettings', uiSettings],
+      ]);
+
+      document.getElementById('app').__vue_app__ = {
+        config: { globalProperties: { $pinia: { _s: piniaMap } } },
+      };
+
+      const auth = {
+        botA: { accessToken: 'token-A-1', apiUrl: '' },
+        botB: { accessToken: 'token-B-1', apiUrl: '' },
+      };
+      localStorage.setItem('ftAuthLoginInfo', JSON.stringify(auth));
+
+      // Build 1004 fake instruments for deep-scroll / search tests.
+      function makeItems(mt, n) {
+        const out = [];
+        for (let i = 0; i < n; i++) {
+          const sym = i === 0 ? 'BTCUSDT' : i === 1 ? 'ETHUSDT' : 'X' + i + 'USDT';
+          out.push({
+            instrument_id: 'binance:' + mt + ':' + sym,
+            source: 'binance',
+            exchange: 'binance',
+            asset_class: 'crypto',
+            market_type: mt,
+            contract_type: mt === 'spot' ? 'spot' : 'perpetual',
+            symbol: sym,
+            pair: i === 0 ? 'BTC/USDT:USDT' : i === 1 ? 'ETH/USDT:USDT' : 'X' + i + '/USDT:USDT',
+            base: sym.replace('USDT', ''),
+            quote: 'USDT',
+            settle: 'USDT',
+            last: 100 + i,
+            last_converted: 100 + i,
+            quote_volume_24h: 10000 - i,
+            quote_volume_24h_converted: 10000 - i,
+            change_24h_pct: 0,
+            change_basis: 'rolling_24h',
+            market_status: 'open',
+            data_ts: Date.now(),
+            has_strategy_data: i < 2,
+            in_active_whitelist: i < 2,
+            in_pairlist_pool: false,
+            has_open_trade: false,
+          });
+        }
+        return out;
+      }
+
+      const state = {
+        capsDelayMs: 0,
+        candleHandlers: [],
+        tickerData: {
+          usdm: makeItems('usdm', 1004),
+          spot: makeItems('spot', 50),
+        },
+        tickerMeta: {
+          usdm: { is_stale: false, error: null, last_success_at: Date.now(), cooldown_until: null },
+          spot: { is_stale: false, error: null, last_success_at: Date.now(), cooldown_until: null },
+        },
+        candleSeq: 0,
+        requests: [],
+        pendingCandles: [],
+      };
+
+      function jsonResponse(body, status) {
+        return new Response(JSON.stringify(body), {
+          status: status || 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+
+      window.fetch = async function (url, opts) {
+        const u = String(url);
+        const authHeader = (opts && opts.headers && opts.headers.Authorization) || '';
+        const entry = { url: u, auth: authHeader, t: Date.now() };
+        state.requests.push(entry);
+
+        if (u.includes('/market_capabilities')) {
+          if (state.capsDelayMs > 0) {
+            const delay = state.capsDelayMs;
+            await new Promise((r) => setTimeout(r, delay));
+          }
+          if (state.capsStatus === 401) return jsonResponse({ detail: 'unauthorized' }, 401);
+          const bot = botStore.activeBot;
+          return jsonResponse({
+            bot_context: {
+              bot_name: bot.botName,
+              exchange: 'binance',
+              trading_mode: 'futures',
+              margin_mode: 'isolated',
+              stake_currency: 'USDT',
+              strategy: 'TestStrat',
+              strategy_timeframe: '1h',
+              dry_run: !!bot.botState.dry_run,
+            },
+            conversion_currency: 'USDT',
+            sources: [],
+          });
+        }
+
+        if (u.includes('/market_tickers')) {
+          const mt = u.includes('market_type=spot') ? 'spot' : 'usdm';
+          const status = state.tickerStatus && state.tickerStatus[mt];
+          if (status === 401) {
+            return jsonResponse({ detail: 'unauthorized' }, 401);
+          }
+          if (status === 503) {
+            return jsonResponse({ detail: 'unavailable' }, 503);
+          }
+          const meta = state.tickerMeta[mt] || {};
+          return jsonResponse({
+            source: 'binance',
+            market_type: mt,
+            quote: 'USDT',
+            conversion_currency: 'USDT',
+            conversion_rate_source: 'binance:spot',
+            conversion_rate_ts: Date.now(),
+            fetched_at: Date.now(),
+            last_success_at: meta.last_success_at,
+            is_stale: !!meta.is_stale,
+            cooldown_until: meta.cooldown_until,
+            error: meta.error,
+            items: state.tickerData[mt] || [],
+          });
+        }
+
+        if (u.includes('/market_candles')) {
+          state.candleSeq += 1;
+          const myId = state.candleSeq;
+          const handler = state.candleHandlers.shift();
+          if (handler) {
+            return handler(u, opts, myId);
+          }
+          const tf = (u.match(/timeframe=([^&]+)/) || [])[1] || '1h';
+          const open = Date.now() - 3600000;
+          return jsonResponse({
+            instrument_id: 'binance:usdm:BTCUSDT',
+            timeframe: decodeURIComponent(tf),
+            limit: 300,
+            is_readonly: true,
+            data_ts: open,
+            fetched_at: Date.now(),
+            last_success_at: Date.now(),
+            is_stale: false,
+            cooldown_until: null,
+            is_last_closed: true,
+            data: [[open, 1, 2, 0.5, 1.5, 10]],
+            error: null,
+          });
+        }
+
+        return jsonResponse({ detail: 'not mocked: ' + u }, 404);
+      };
+
+      // Sidebar pair clicks update selectedPair (and notify subscribers).
+      document.getElementById('pair-sidebar').addEventListener('click', (e) => {
+        const li = e.target.closest('li[button], li[role="button"]');
+        if (!li) return;
+        const pair = li.getAttribute('data-pair');
+        const bot = botStore.activeBot;
+        const prev = bot.selectedPair;
+        bot.selectedPair = pair;
+        document.getElementById('pair-label').textContent = pair;
+        if (prev !== pair) bot._emit();
+        // Same-pair click: still dispatch a native click for capture listeners;
+        // selectedPair unchanged so $subscribe alone would miss it (B1).
+      });
+
+      window.__mbTest = {
+        bots,
+        botStore,
+        auth,
+        state,
+        setAuthToken(botId, token) {
+          auth[botId].accessToken = token;
+          localStorage.setItem('ftAuthLoginInfo', JSON.stringify(auth));
+        },
+        selectBot(id) {
+          botStore.select(id);
+        },
+        queueCandle(handler) {
+          state.candleHandlers.push(handler);
+        },
+        resetRequests() {
+          state.requests = [];
+        },
+        requests() {
+          return state.requests.slice();
+        },
+        openPopover() {
+          const btn = document.querySelector('.ft-ms-btn');
+          if (btn) btn.click();
+        },
+        jsonResponse,
+      };
+    })();
+  </script>
+  <script src="/market-selector.js"></script>
+</body>
+</html>

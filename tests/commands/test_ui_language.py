@@ -29,6 +29,14 @@ class TestUILanguage(TestCase):
         bundle = (self.folder / SCRIPT.lstrip("/")).read_text(encoding="utf-8")
         self.assertIn("Username", bundle)
         self.assertIn("用户名", bundle)
+        # Market / strategy helpers are installed alongside language when sources exist.
+        market_src = (
+            Path(__file__).resolve().parents[2] / "freqtrade/rpc/api_server/ui/market-selector.js"
+        )
+        if market_src.is_file():
+            self.assertIn("/assets/ft-market-selector.js", html)
+            self.assertEqual(html.count("/assets/ft-market-selector.js"), 1)
+            self.assertTrue((self.folder / "assets/ft-market-selector.js").is_file())
 
     def test_skip_without_index(self):
         install_ui_language(self.folder)

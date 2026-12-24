@@ -1,4 +1,4 @@
-"""Add the local language selector (and trading strategy switch) to FreqUI."""
+"""Add the local language selector and trade-view helpers to FreqUI."""
 
 import json
 from pathlib import Path
@@ -7,6 +7,21 @@ from pathlib import Path
 UI = Path(__file__).resolve().parents[1] / "rpc/api_server/ui"
 SCRIPT = '<script defer src="/assets/ft-language.js"></script>'
 STRATEGY_SCRIPT = '<script defer src="/assets/ft-strategy-switch.js"></script>'
+MARKET_SCRIPT = '<script defer src="/assets/ft-market-selector.js"></script>'
+
+
+def _inject_script(html: str, tag: str) -> str:
+    if tag in html:
+        return html
+    return html.replace("</head>", f"  {tag}\n</head>", 1)
+
+
+def _install_asset(assets: Path, src_name: str, dest_name: str) -> bool:
+    src = UI / src_name
+    if not src.is_file():
+        return False
+    (assets / dest_name).write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    return True
 
 
 def install_ui_language(folder: Path) -> None:
@@ -27,20 +42,17 @@ def install_ui_language(folder: Path) -> None:
     assets = folder / "assets"
     assets.mkdir(exist_ok=True)
     target = assets / "ft-language.js"
-    # Preserve an unrelated future UI language file, but still install strategy switch.
+    # Preserve an unrelated future UI language file and do not touch index.html.
     skip_language = target.exists() and SCRIPT not in html
-    if not skip_language:
-        target.write_text(bundle, encoding="utf-8")
-        if SCRIPT not in html:
-            html = html.replace("</head>", f"  {SCRIPT}\n</head>", 1)
+    if skip_language:
+        return
 
-    # Trading strategy switcher (dry-run + live) — always refresh asset content.
-    switch_src = UI / "strategy-switch.js"
-    if switch_src.is_file():
-        (assets / "ft-strategy-switch.js").write_text(
-            switch_src.read_text(encoding="utf-8"), encoding="utf-8"
-        )
-        if STRATEGY_SCRIPT not in html:
-            html = html.replace("</head>", f"  {STRATEGY_SCRIPT}\n</head>", 1)
+    target.write_text(bundle, encoding="utf-8")
+    html = _inject_script(html, SCRIPT)
+
+    if _install_asset(assets, "strategy-switch.js", "ft-strategy-switch.js"):
+        html = _inject_script(html, STRATEGY_SCRIPT)
+    if _install_asset(assets, "market-selector.js", "ft-market-selector.js"):
+        html = _inject_script(html, MARKET_SCRIPT)
 
     index.write_text(html, encoding="utf-8")
