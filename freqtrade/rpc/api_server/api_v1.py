@@ -18,6 +18,7 @@ from freqtrade.rpc.api_server.api_schemas import (
     Ping,
     PlotConfig,
     ShowConfig,
+    StrategyListResponse,
     StrategyName,
     StrategyResponse,
     SysInfo,
@@ -73,7 +74,8 @@ logger = logging.getLogger(__name__)
 # 2.49: Add /lookahead_analysis and /recursive_analysis endpoints and background job deletion
 # 2.50: Updated supported timerange to include hour/minute precision.
 # 2.51: Add Strategy parameter Modification in webserver mode, pair_history from backtest result
-API_VERSION = 2.51
+# 2.52: Add POST /strategy/switch for dry-run and live trading
+API_VERSION = 2.52
 
 # Public API, requires no auth.
 router_public = APIRouter()
@@ -159,6 +161,19 @@ def markets(
         ),
         "exchange_id": exchange.id,
     }
+
+
+@router.get("/strategies", response_model=StrategyListResponse, tags=["Strategy"])
+def list_strategies(config=Depends(get_config)):
+    """List available strategies (dry-run, live, and webserver)."""
+    from freqtrade.resolvers.strategy_resolver import StrategyResolver
+    from freqtrade.rpc.api_server.strategy_rank import strategy_sort_key
+
+    strategies = StrategyResolver.search_all_objects(
+        config, False, config.get("recursive_strategy_search", False)
+    )
+    strategies = sorted(strategies, key=lambda x: strategy_sort_key(x["name"]))
+    return {"strategies": [x["name"] for x in strategies]}
 
 
 @router.get("/strategy/{strategy}", response_model=StrategyResponse, tags=["Strategy"])

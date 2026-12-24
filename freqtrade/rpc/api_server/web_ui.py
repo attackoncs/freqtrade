@@ -45,7 +45,11 @@ async def index_html(rest_of_path: str):
         media_type = "application/javascript"
     if filename.is_file() and filename.is_relative_to(uibase):
         # The language bundle is regenerated in place; do not let the browser keep a stale copy.
-        headers = {"Cache-Control": "no-cache"} if filename.name == "ft-language.js" else None
+        headers = (
+            {"Cache-Control": "no-cache"}
+            if filename.name in ("ft-language.js", "ft-strategy-switch.js")
+            else None
+        )
         return FileResponse(str(filename), media_type=media_type, headers=headers)
 
     index_file = uibase / "index.html"

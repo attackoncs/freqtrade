@@ -640,6 +640,30 @@ class StrategyResponse(BaseModel):
     code: str
 
 
+class StrategySwitchPayload(BaseModel):
+    strategy: StrategyName
+    timeframe: str | None = None
+    # None = leave whitelist unchanged; [] not allowed for trading
+    pair_whitelist: list[str] | None = None
+
+
+class StrategySwitchResponse(BaseModel):
+    status: str
+    strategy: str
+    timeframe: str | None = None
+    pair_whitelist: list[str] = Field(default_factory=list)
+    strategy_timeframe: str | None = None
+    timeframe_overridden: bool = False
+    open_trades: int = 0
+
+
+class StrategyMetaResponse(BaseModel):
+    strategy: str
+    timeframe: str | None = None
+    timeframe_in_strategy: bool = False
+    can_short: bool = False
+
+
 class AvailablePairs(BaseModel):
     length: int
     pairs: list[str]

@@ -9,7 +9,6 @@ from freqtrade.rpc.api_server.api_schemas import (
     ExchangeListResponse,
     FreqAIModelListResponse,
     HyperoptLossListResponse,
-    StrategyListResponse,
 )
 from freqtrade.rpc.api_server.deps import get_config
 
@@ -20,18 +19,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-@router.get("/strategies", response_model=StrategyListResponse, tags=["Strategy"])
-def list_strategies(config=Depends(get_config)):
-    from freqtrade.resolvers.strategy_resolver import StrategyResolver
-    from freqtrade.rpc.api_server.strategy_rank import strategy_sort_key
-
-    strategies = StrategyResolver.search_all_objects(
-        config, False, config.get("recursive_strategy_search", False)
-    )
-    # FreqUI dropdown: freqtradestrategy.com Return high->low, then A-Z.
-    strategies = sorted(strategies, key=lambda x: strategy_sort_key(x["name"]))
-
-    return {"strategies": [x["name"] for x in strategies]}
+# /strategies lives on api_v1 so dry-run/live trading can list strategies too.
 
 
 @router.get("/exchanges", response_model=ExchangeListResponse, tags=[])

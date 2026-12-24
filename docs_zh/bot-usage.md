@@ -2,6 +2,9 @@
 
 本文说明机器人的各项参数及如何运行。
 
+!!! tip "模拟盘 + 飞书"
+    Dry-Run 自动买卖与飞书买卖提示的逐步复现指南见：[模拟盘自动买卖 + 飞书通知](dryrun-feishu.md)。
+
 !!! Note
     若使用过 `setup.sh`，运行 freqtrade 命令前请先激活虚拟环境（`source .venv/bin/activate`）。
 

@@ -31,10 +31,14 @@ from freqtrade.rpc.api_server.api_schemas import (
     ResultMsg,
     Stats,
     StatusMsg,
+    StrategyMetaResponse,
+    StrategyName,
+    StrategySwitchPayload,
+    StrategySwitchResponse,
     WalletHistoryResponse,
     WhitelistResponse,
 )
-from freqtrade.rpc.api_server.deps import get_config, get_rpc
+from freqtrade.rpc.api_server.deps import get_config, get_rpc, is_trading_mode
 from freqtrade.rpc.rpc import RPCException
 
 
@@ -339,6 +343,34 @@ def pause(rpc: RPC = Depends(get_rpc)):
 @router.post("/reload_config", response_model=StatusMsg, tags=["Bot-control"])
 def reload_config(rpc: RPC = Depends(get_rpc)):
     return rpc._rpc_reload_config()
+
+
+@router.get(
+    "/strategy_meta/{strategy}",
+    response_model=StrategyMetaResponse,
+    tags=["Bot-control"],
+)
+def strategy_meta(strategy: StrategyName, rpc: RPC = Depends(get_rpc)):
+    """Return timeframe / short capability for a strategy without activating it."""
+    return rpc._rpc_strategy_meta(strategy)
+
+
+@router.post(
+    "/strategy/switch",
+    response_model=StrategySwitchResponse,
+    tags=["Bot-control"],
+    dependencies=[Depends(is_trading_mode)],
+)
+def switch_strategy(payload: StrategySwitchPayload, rpc: RPC = Depends(get_rpc)):
+    """
+    Switch the live/dry-run trading strategy (and optional timeframe / whitelist)
+    then reload the bot process so indicator/signal code actually changes.
+    """
+    return rpc._rpc_switch_strategy(
+        payload.strategy,
+        timeframe=payload.timeframe,
+        pair_whitelist=payload.pair_whitelist,
+    )
 
 
 @router.get("/pair_candles", response_model=PairHistory, tags=["Candle data"])

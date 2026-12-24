@@ -1,5 +1,8 @@
 # Webhook 使用
 
+!!! tip "飞书模拟盘实操"
+    若要在家用电脑上配置 **Dry-Run 自动买卖 + 飞书买卖提示**，请按逐步指南操作：[模拟盘自动买卖 + 飞书通知](dryrun-feishu.md)。
+
 ## 配置
 
 在配置文件中添加 `webhook` 段并将 `webhook.enabled` 设为 `true` 以启用 Webhook。

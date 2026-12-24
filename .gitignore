@@ -16,6 +16,7 @@ freqtrade-plot.html
 freqtrade-profit-plot.html
 freqtrade/rpc/api_server/ui/*
 !freqtrade/rpc/api_server/ui/language.js
+!freqtrade/rpc/api_server/ui/strategy-switch.js
 !freqtrade/rpc/api_server/ui/zh-*.json
 
 # Macos related

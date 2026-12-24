@@ -20,5 +20,6 @@ FreqUI 的界面中文由 `install-ui` 注入的语言包提供，与本文档�
 
 部分仅中文维护、无英文对译的说明也放在本目录，例如：
 
+- [模拟盘自动买卖 + 飞书通知](dryrun-feishu.md)：Dry-Run 自动开平仓与飞书 Webhook 逐步复现（适合家用电脑照做）。
 - [美股 / 长桥相关开源项目](stock-broker-opensource.md)：Freqtrade 能力边界，以及长桥/美股方向的开源替代选型。
 - [开源策略来源](strategy-opensource.md)：官方策略仓库、横向回测、社区排行与使用注意。

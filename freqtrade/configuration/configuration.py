@@ -159,9 +159,10 @@ class Configuration:
         logger.info(f'Using DB: "{parse_db_uri_for_logging(config["db_url"])}"')
 
     def _process_common_options(self, config: Config) -> None:
-        # Set strategy if not specified in config and or if it's non default
-        if self.args.get("strategy") or not config.get("strategy"):
-            config.update({"strategy": self.args.get("strategy")})
+        # Strategy: runtime override (UI switch) > CLI > config.json
+        from freqtrade.configuration.runtime_overrides import apply_strategy_selection
+
+        apply_strategy_selection(config, self.args)
 
         self._args_to_config(
             config, argname="strategy_path", logstring="Using additional Strategy lookup path: {}"

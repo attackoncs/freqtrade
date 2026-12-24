@@ -23,6 +23,7 @@ nav:
         - freqUI: freq-ui.md
         - REST API: rest-api.md
         - Webhook: webhook-config.md
+        - 模拟盘 + 飞书通知: dryrun-feishu.md
     - 数据下载: data-download.md
     - 回测: backtesting.md
     - Hyperopt: hyperopt.md
