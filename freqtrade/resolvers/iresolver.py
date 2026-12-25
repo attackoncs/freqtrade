@@ -6,6 +6,7 @@ import importlib.util
 import inspect
 import logging
 import sys
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,10 @@ from freqtrade.exceptions import OperationalException
 
 logger = logging.getLogger(__name__)
 
+# Serialize sys.path mutations across concurrent strategy loads (e.g. API /strategies).
+# RLock: nested PathModifier during recursive import must not deadlock.
+_PATH_MODIFIER_LOCK = threading.RLock()
+
 
 class PathModifier:
     def __init__(self, path: Path):
@@ -23,14 +28,22 @@ class PathModifier:
 
     def __enter__(self):
         """Inject path to allow importing with relative imports."""
-        sys.path.insert(0, str(self.path))
+        _PATH_MODIFIER_LOCK.acquire()
+        try:
+            sys.path.insert(0, str(self.path))
+        except Exception:
+            _PATH_MODIFIER_LOCK.release()
+            raise
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Undo insertion of local path."""
-        str_path = str(self.path)
-        if str_path in sys.path:
-            sys.path.remove(str_path)
+        try:
+            str_path = str(self.path)
+            if str_path in sys.path:
+                sys.path.remove(str_path)
+        finally:
+            _PATH_MODIFIER_LOCK.release()
 
 
 class IResolver:

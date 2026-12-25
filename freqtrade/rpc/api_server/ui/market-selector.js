@@ -36,8 +36,13 @@
   let sideFilter = 'all'; // all | long | short
   let searchText = '';
   let items = [];
+  // Keep per-market rows so tab switches / cooldown do not blank the other market (M9).
+  let itemsByMarket = { spot: [], usdm: [] };
   let displayIds = [];
   let capabilities = null;
+  let capsSeq = 0;
+  const QUOTE_WHITELIST = { USDT: 1, USDC: 1, BTC: 1, ALL: 1 };
+  const MAX_READONLY_CANDLES = 2000;
   // Per-market snapshot meta so one market's cooldown cannot block another (B4).
   let tickerMetaByMarket = {
     spot: emptyTickerMeta(),
@@ -126,7 +131,9 @@
       if (!raw) return;
       const p = JSON.parse(raw);
       if (p.activeTab) activeTab = p.activeTab;
-      if (p.quoteFilter) quoteFilter = p.quoteFilter;
+      if (p.quoteFilter && Object.hasOwn(QUOTE_WHITELIST, p.quoteFilter)) {
+        quoteFilter = p.quoteFilter;
+      }
       if (p.sortKey) sortKey = p.sortKey;
       if (p.sortDir) sortDir = p.sortDir;
     } catch (e) {}
@@ -199,6 +206,7 @@
   }
 
   function bumpAllSeq() {
+    capsSeq += 1;
     bumpListSeq();
     bumpCandleSeq();
   }
@@ -556,7 +564,7 @@
 #${ROOT_ID} .ft-ms-badge{display:inline-block;font-size:10px;padding:0 4px;margin-left:4px;border-radius:3px;background:${dark ? '#333' : '#e8e8e8'}}
 #${ROOT_ID} .ft-ms-foot{padding:6px 8px;font-size:11px;opacity:.75;border-top:1px solid ${dark ? '#333' : '#eee'}}
 #${ROOT_ID} .ft-ms-err{color:#f6465d;padding:8px;font-size:12px}
-#${OVERLAY_ID}{position:absolute;inset:0;z-index:40;pointer-events:auto;display:flex;flex-direction:column;background:${dark ? 'rgba(18,18,18,.97)' : 'rgba(255,255,255,.97)'}}
+#${OVERLAY_ID}{position:absolute;inset:0;z-index:20;pointer-events:auto;display:flex;flex-direction:column;background:${dark ? 'rgba(18,18,18,.97)' : 'rgba(255,255,255,.97)'}}
 #${OVERLAY_ID} .ft-ro-bar{display:flex;gap:8px;align-items:center;padding:6px 10px;border-bottom:1px solid ${dark ? '#333' : '#ddd'};font-size:12px;flex-wrap:wrap}
 #${OVERLAY_ID} .ft-ro-tag{background:#f0b90b;color:#111;font-weight:700;padding:2px 6px;border-radius:3px}
 #${OVERLAY_ID} .ft-ro-why{opacity:.8;font-size:11px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -590,6 +598,7 @@
     if (!host) return null;
     root = document.createElement('div');
     root.id = ROOT_ID;
+    root.setAttribute('translate', 'no');
     host.appendChild(root);
     return root;
   }
@@ -603,7 +612,25 @@
     else sortDir = 'desc';
     freezeOrder = false;
     savePrefs();
+    updateSortHeaders();
     renderList();
+  }
+
+  function updateSortHeaders() {
+    const root = document.getElementById(ROOT_ID);
+    const pop = root && root.querySelector('.ft-ms-pop');
+    if (!pop) return;
+    const unit = displayUnit();
+    const cols = {
+      name: '名称',
+      quote_volume_24h_converted: '成交额(' + unit + ')',
+      last_converted: '最新价(' + unit + ')',
+      change_24h_pct: '24h涨跌',
+    };
+    pop.querySelectorAll('.ft-ms-cols [data-sort]').forEach((el) => {
+      const k = el.getAttribute('data-sort');
+      el.textContent = (cols[k] || k) + sortMark(k);
+    });
   }
 
   function sortMark(key) {
@@ -637,6 +664,10 @@
       // Bind once on the pop shell — not after each innerHTML rebuild.
       pop.addEventListener('keydown', onKeyNav);
     }
+    const prevSearch = pop.querySelector('[data-role="search"]');
+    const hadSearchFocus = !!(prevSearch && document.activeElement === prevSearch);
+    const prevSelStart = hadSearchFocus ? prevSearch.selectionStart : null;
+    const prevSelEnd = hadSearchFocus ? prevSearch.selectionEnd : null;
     const bot = activeBot();
     const botName = (bot && (bot.botName || bot.name)) || selectedBotId() || '';
     const drySuffix = botDryRunSuffix();
@@ -699,6 +730,14 @@
       '<div class="ft-ms-foot" data-role="foot"></div>';
 
     const search = pop.querySelector('[data-role="search"]');
+    if (hadSearchFocus && search) {
+      search.focus();
+      try {
+        if (prevSelStart != null && prevSelEnd != null) {
+          search.setSelectionRange(prevSelStart, prevSelEnd);
+        }
+      } catch (e) {}
+    }
     search.addEventListener('input', () => {
       searchText = search.value;
       resetListInteractionState();
@@ -709,6 +748,7 @@
       b.addEventListener('click', () => {
         activeTab = b.getAttribute('data-tab');
         quoteFilter = 'USDT';
+        syncItemsFromMarketCache();
         resetListInteractionState();
         savePrefs();
         renderPopover(root);
@@ -1128,20 +1168,53 @@
   }
 
   function findChartContainer() {
-    const btn =
+    // Mount overlay on the chart surface only — never a parent that also wraps
+    // the pair toolbar / 行情 button (H6), and avoid ECharts internal div (N11).
+    const refresh =
       document.querySelector('button[title="Refresh chart"]') ||
       document.querySelector('button[title="刷新图表"]');
-    if (!btn) return null;
-    let p = btn.parentElement;
-    for (let i = 0; i < 12 && p; i++) {
-      if (p.clientHeight > 200 && p.querySelector('canvas, svg, .echarts')) return p;
-      p = p.parentElement;
-    }
-    // Fallback: largest chart-looking node.
-    const nodes = document.querySelectorAll('[class*="candle"], [class*="Candle"], [class*="chart"]');
+    const rootBtn = document.getElementById(ROOT_ID);
+    const wrapsToolbar = (el) =>
+      !!((refresh && el.contains(refresh)) || (rootBtn && el.contains(rootBtn)));
+    const canvases = document.querySelectorAll(
+      'canvas, svg.echarts, div[_echarts_instance_], [class*="candle"] canvas'
+    );
     let best = null;
+    canvases.forEach((node) => {
+      if (node.closest('#' + OVERLAY_ID)) return;
+      let p = node.parentElement;
+      let candidate = null;
+      for (let i = 0; i < 8 && p; i++) {
+        if (wrapsToolbar(p)) break;
+        if (p.clientHeight > 200) {
+          // Climb to highest chart host below toolbar so ECharts re-init won't wipe overlay.
+          candidate = p;
+        }
+        p = p.parentElement;
+      }
+      if (candidate && (!best || candidate.clientHeight > best.clientHeight)) {
+        best = candidate;
+      }
+    });
+    if (best) return best;
+    // Fallback for "No pair selected" (no canvas yet): sibling chart area next to toolbar.
+    if (refresh) {
+      let row = refresh.parentElement;
+      for (let i = 0; i < 4 && row && row.parentElement; i++) {
+        const sibs = row.parentElement.children;
+        for (let j = 0; j < sibs.length; j++) {
+          const s = sibs[j];
+          if (s === row || wrapsToolbar(s)) continue;
+          if (s.clientHeight > 180 && (!best || s.clientHeight > best.clientHeight)) best = s;
+        }
+        if (best) return best;
+        row = row.parentElement;
+      }
+    }
+    const nodes = document.querySelectorAll('[class*="candle"], [class*="Candle"], [class*="chart"]');
     nodes.forEach((n) => {
-      if (n.clientHeight > 180 && (!best || n.clientHeight > best.clientHeight)) best = n;
+      if (n.closest('#' + OVERLAY_ID) || n.clientHeight <= 180 || wrapsToolbar(n)) return;
+      if (!best || n.clientHeight > best.clientHeight) best = n;
     });
     return best;
   }
@@ -1162,6 +1235,7 @@
       if (style.position === 'static') host.style.position = 'relative';
       overlay = document.createElement('div');
       overlay.id = OVERLAY_ID;
+      overlay.setAttribute('translate', 'no');
       host.appendChild(overlay);
     }
     const reason = readonlyReason(it);
@@ -1188,10 +1262,13 @@
       loadCandles(true);
     });
     overlay.querySelector('[data-role="retry"]').addEventListener('click', () => {
-      if (authDead) return;
+      // Allow manual retry after FreqUI refreshed the access token (H6 / N10).
+      tryRecoverAuth();
+      if (authDead) clearAuthDead();
       const btn = overlay.querySelector('[data-role="retry"]');
       if (btn && btn.disabled) return;
       loadCandles(true);
+      startCandlePoll();
     });
     overlay.querySelector('[data-role="back"]').addEventListener('click', () => closeReadonlyOverlay(true));
     setupCanvas(overlay.querySelector('canvas'));
@@ -1246,8 +1323,13 @@
     }
     if (retry) {
       const cooling = data && data.cooldown_until && data.cooldown_until > Date.now();
-      retry.disabled = !!cooling || authDead;
-      retry.title = authDead ? '凭据失效' : cooling ? '冷却中，请稍后再试' : '重试';
+      // Keep retry clickable on authDead so a refreshed token can resume.
+      retry.disabled = !!cooling;
+      retry.title = authDead
+        ? '凭据曾失效 — 点击将检测新 Token'
+        : cooling
+          ? '冷却中，请稍后再试'
+          : '重试';
     }
   }
 
@@ -1287,11 +1369,18 @@
 
   function setupCanvas(cv) {
     if (!cv) return;
-    // Tear down previous listeners before rebinding.
-    if (chartState && chartState.onMouseUp) {
-      try {
-        window.removeEventListener('mouseup', chartState.onMouseUp);
-      } catch (e) {}
+    // Tear down previous listeners / ResizeObserver before rebinding (M9).
+    if (chartState) {
+      if (chartState.ro) {
+        try {
+          chartState.ro.disconnect();
+        } catch (e) {}
+      }
+      if (chartState.onMouseUp) {
+        try {
+          window.removeEventListener('mouseup', chartState.onMouseUp);
+        } catch (e) {}
+      }
     }
     let dragging = false;
     let lastX = 0;
@@ -1483,7 +1572,7 @@
       }
       const rows = data.data || [];
       if (candleReplaceOnce || !readonlyCandles.length) {
-        readonlyCandles = rows.slice();
+        readonlyCandles = rows.slice(-MAX_READONLY_CANDLES);
         candleReplaceOnce = false;
       } else {
         const map = {};
@@ -1495,7 +1584,8 @@
         });
         readonlyCandles = Object.keys(map)
           .map((k) => map[k])
-          .sort((a, b) => a[0] - b[0]);
+          .sort((a, b) => a[0] - b[0])
+          .slice(-MAX_READONLY_CANDLES);
       }
       candleLoadMsg = readonlyCandles.length ? '' : '暂无K线数据';
       updateCandleTs(data);
@@ -1511,6 +1601,12 @@
         if (candleReplaceOnce) {
           readonlyCandles = [];
         }
+        updateCandleTs({
+          is_stale: true,
+          error: candleLoadMsg,
+          last_success_at: candleLastSuccessAt,
+          cooldown_until: null,
+        });
         syncOverlayAuth();
         drawChart();
       }
@@ -1532,29 +1628,47 @@
   }
 
   async function loadCapabilities() {
-    // Return true only when this seq/bot still owns a successful response (A2).
-    // Stale / failed must return false so callers do not chain loadTickers().
+    // Independent capsSeq so tab/ticker bumps cannot abort capabilities (M9).
     if (!canRequest()) {
       syncAuthError();
       return false;
     }
-    // Reuse current listSeq — do not bump (would abort in-flight tickers).
-    const seq = listSeq || bumpListSeq();
+    const seq = ++capsSeq;
     const botId = selectedBotId();
     try {
-      capabilities = await apiFetch('/market_capabilities', 'list', seq, botId);
-      if (!isRequestCurrent('list', seq, botId)) return false;
+      // Use a dedicated kind that only checks botId via custom guard below.
+      const auth = readAuthForSelectedBot();
+      if (!auth) {
+        markAuthDead(botId, 'list', listSeq, null, '当前机器人凭据失效，请重连');
+        return false;
+      }
+      const res = await fetch(apiBase(auth) + '/market_capabilities', {
+        headers: { Authorization: 'Bearer ' + auth.token, Accept: 'application/json' },
+      });
+      if (seq !== capsSeq || botId !== selectedBotId()) return false;
+      if (res.status === 401) {
+        markAuthDead(botId, 'list', listSeq, auth.token, '当前机器人凭据失效，请重连');
+        return false;
+      }
+      if (!res.ok) {
+        if (seq === capsSeq && botId === selectedBotId()) {
+          capabilities = null;
+          syncAuthError();
+        }
+        return false;
+      }
+      const capsData = await res.json();
+      if (seq !== capsSeq || botId !== selectedBotId()) return false;
+      capabilities = capsData;
       loadPrefs();
       syncAuthError();
-      // Refresh dry_run label after capabilities arrive.
       if (popoverOpen) {
         const root = document.getElementById(ROOT_ID);
         if (root) renderPopover(root);
       }
       return true;
     } catch (e) {
-      if (e && e.stale) return false;
-      if (isRequestCurrent('list', seq, botId)) {
+      if (seq === capsSeq && botId === selectedBotId()) {
         capabilities = null;
         syncAuthError();
       }
@@ -1575,6 +1689,23 @@
       cooldown_until: r.cooldown_until || null,
     };
     return r.items || [];
+  }
+
+  function syncItemsFromMarketCache() {
+    if (activeTab === 'favorites') {
+      const seen = new Set();
+      const merged = [];
+      itemsByMarket.usdm.concat(itemsByMarket.spot).forEach((it) => {
+        if (seen.has(it.instrument_id)) return;
+        seen.add(it.instrument_id);
+        merged.push(it);
+      });
+      items = merged;
+    } else {
+      const mt = activeTab === 'spot' ? 'spot' : 'usdm';
+      items = itemsByMarket[mt].slice();
+    }
+    if (!freezeOrder) displayIds = [];
   }
 
   async function loadTickers() {
@@ -1606,6 +1737,7 @@
       } else {
         const mt = activeTab === 'spot' ? 'spot' : 'usdm';
         if (!forceTickerRefresh && marketCooling(mt)) {
+          syncItemsFromMarketCache();
           renderList();
           return;
         }
@@ -1620,6 +1752,7 @@
         });
       }
       if (!jobs.length) {
+        syncItemsFromMarketCache();
         renderList();
         return;
       }
@@ -1633,13 +1766,10 @@
       // Drop late responses after a newer loadTickers started.
       if (seq !== listSeq || botId !== selectedBotId()) return;
 
-      const byMt = { spot: [], usdm: [] };
-      // Keep previous market items when that market was skipped due to cooldown.
-      items.forEach((it) => {
-        if (it.market_type === 'spot' || it.market_type === 'usdm') {
-          byMt[it.market_type].push(it);
-        }
-      });
+      const byMt = {
+        spot: itemsByMarket.spot.slice(),
+        usdm: itemsByMarket.usdm.slice(),
+      };
       let anyStaleEmpty = false;
       settled.forEach((result, idx) => {
         const mt = jobs[idx].mt;
@@ -1668,6 +1798,7 @@
           return;
         }
         byMt[mt] = rows;
+        itemsByMarket[mt] = rows;
       });
 
       let merged;
@@ -1768,19 +1899,20 @@
 
   function cleanup(full) {
     stopListPoll();
+    // Always stop candle polling when leaving chrome — even partial cleanup (M9).
+    stopCandlePoll();
     if (full) {
-      stopCandlePoll();
       closeReadonlyOverlay(false);
       const root = document.getElementById(ROOT_ID);
       if (root) root.remove();
       mounted = false;
       popoverOpen = false;
     } else {
+      closeReadonlyOverlay(false);
       const root = document.getElementById(ROOT_ID);
       if (root) root.remove();
       mounted = false;
       popoverOpen = false;
-      stopListPoll();
     }
   }
 
@@ -1791,6 +1923,7 @@
     prefsLoadedFor = null;
     bumpAllSeq();
     items = [];
+    itemsByMarket = { spot: [], usdm: [] };
     displayIds = [];
     freezeOrder = false;
     hoverIdx = -1;
@@ -1860,10 +1993,19 @@
   }
 
   function onDocClickCapture(e) {
+    const root = document.getElementById(ROOT_ID);
+    // Close popover on outside click (keep focus inside search).
+    if (popoverOpen && root && !root.contains(e.target)) {
+      const overlay = document.getElementById(OVERLAY_ID);
+      if (!(overlay && overlay.contains(e.target))) {
+        popoverOpen = false;
+        stopListPoll();
+        renderPopover(root);
+      }
+    }
     if (!readonlyOpen) return;
     const overlay = document.getElementById(OVERLAY_ID);
     if (overlay && overlay.contains(e.target)) return;
-    const root = document.getElementById(ROOT_ID);
     if (root && root.contains(e.target)) return;
     // B1: FreqUI v3.3.1 sidebar pairs are <li button=""> (role=null) inside
     // div[role=tabpanel]; also match trade/pair rows and li[role=button].
@@ -1913,6 +2055,15 @@
     watchSelectedPair();
   }
 
+  function onStorage(e) {
+    if (!e || e.key !== 'ftAuthLoginInfo') return;
+    // FreqUI token refresh writes localStorage — resume polling (H6).
+    if (tryRecoverAuth()) {
+      if (popoverOpen) startListPoll();
+      if (readonlyOpen) startCandlePoll();
+    }
+  }
+
   function boot() {
     lastBotId = selectedBotId();
     render();
@@ -1920,6 +2071,7 @@
     watchSelectedPair();
     window.addEventListener('hashchange', onRouteChange);
     window.addEventListener('popstate', onRouteChange);
+    window.addEventListener('storage', onStorage);
     document.addEventListener('click', onDocClickCapture, true);
     document.addEventListener('visibilitychange', onVisibility);
     // Interval is a recovery fallback; primary bot-switch is Pinia $subscribe.
@@ -1927,6 +2079,17 @@
       ensureStyles();
       onBotChanged();
       watchSelectedBot();
+      // Same-tab token refresh does not fire window 'storage' event (N10).
+      if (authDead && tryRecoverAuth()) {
+        if (popoverOpen) {
+          loadTickers();
+          startListPoll();
+        }
+        if (readonlyOpen) {
+          loadCandles(false);
+          startCandlePoll();
+        }
+      }
       if (isTradeChartRoute() && hasLiveChartChrome()) {
         if (!mounted) {
           render();

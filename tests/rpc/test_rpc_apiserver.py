@@ -548,6 +548,48 @@ def test_api_reloadconf(botclient):
     assert ftbot.state == State.RELOAD_CONFIG
 
 
+def test_api_strategy_switch(botclient, tmp_path):
+    from freqtrade.configuration.runtime_overrides import clear_strategy_override
+
+    ftbot, client = botclient
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        rapidjson.dumps({"strategy": CURRENT_TEST_STRATEGY, "timeframe": "5m"}),
+        encoding="utf-8",
+    )
+    ftbot.config["config_files"] = [str(cfg_path)]
+    ftbot.config["strategy"] = CURRENT_TEST_STRATEGY
+    ftbot.state = State.RUNNING
+
+    rc = client_get(client, f"{BASE_URI}/strategy_meta/{CURRENT_TEST_STRATEGY}")
+    assert_response(rc)
+    assert rc.json()["strategy"] == CURRENT_TEST_STRATEGY
+
+    rc = client_post(
+        client,
+        f"{BASE_URI}/strategy/switch",
+        data={"strategy": CURRENT_TEST_STRATEGY, "timeframe": "15m"},
+    )
+    assert_response(rc)
+    body = rc.json()
+    assert body["strategy"] == CURRENT_TEST_STRATEGY
+    assert body["timeframe"] == "15m"
+    assert body["persisted"] is True
+    assert ftbot.state == State.RELOAD_CONFIG
+
+    ftbot.state = State.RUNNING
+    clear_strategy_override()
+    rc = client_post(
+        client,
+        f"{BASE_URI}/strategy/switch",
+        data={"strategy": "StrategyTestV3Futures"},
+    )
+    assert rc.status_code == 502
+    assert ftbot.state == State.RUNNING
+    on_disk = rapidjson.loads(cfg_path.read_text(encoding="utf-8"))
+    assert on_disk["strategy"] == CURRENT_TEST_STRATEGY
+
+
 def test_api_pause(botclient):
     _ftbot, client = botclient
 

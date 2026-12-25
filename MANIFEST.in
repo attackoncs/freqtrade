@@ -7,5 +7,7 @@ include freqtrade/rpc/api_server/ui/fallback_file.html
 include freqtrade/rpc/api_server/ui/favicon.ico
 include freqtrade/rpc/api_server/ui/zh-*.json
 include freqtrade/rpc/api_server/ui/language.js
+include freqtrade/rpc/api_server/ui/strategy-switch.js
+include freqtrade/rpc/api_server/ui/market-selector.js
 
 prune tests

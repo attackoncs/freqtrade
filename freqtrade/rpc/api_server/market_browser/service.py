@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import time
-from copy import deepcopy
+import weakref
 from datetime import UTC, datetime
 from typing import Any
 
@@ -13,9 +15,11 @@ from freqtrade.exchange import timeframe_to_seconds
 from freqtrade.persistence import Trade
 from freqtrade.rpc.api_server.market_browser.cache import candle_cache, ticker_cache
 from freqtrade.rpc.api_server.market_browser.providers.binance import (
+    CANDLE_TTL,
     WEIGHT_TICKER_SPOT,
     WEIGHT_TICKER_USDM,
     BinanceMarketProvider,
+    klines_weight,
     ticker_ttl,
 )
 from freqtrade.rpc.api_server.market_browser.proxy import (
@@ -43,6 +47,7 @@ CONVERSION_PAIRS = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "USDCUSDT")
 CANDLE_FETCH_LIMIT = 1000
 # Max age for spot FX rates used by futures conversion (seconds).
 FX_MAX_AGE_SEC = 120.0
+NEGATIVE_CACHE_SEC = 8.0
 
 
 class MarketBrowserService:
@@ -59,7 +64,9 @@ class MarketBrowserService:
         else:
             try:
                 proxy = get_shared_proxy(exchange_conf)
-                self.provider = BinanceMarketProvider(proxy=proxy, limiter=binance_limiter)
+                self.provider = BinanceMarketProvider(
+                    proxy=proxy, limiter=binance_limiter, exchange_conf=exchange_conf
+                )
             except ProxyConfigError as exc:
                 self._proxy_config_error = exc
                 # Placeholder; _ensure_proxy_ok() gates all upstream use.
@@ -130,20 +137,34 @@ class MarketBrowserService:
             return trading_mode in ("futures", TradingMode.FUTURES.value)
         return False
 
-    def _open_trades_by_pair(self) -> dict[str, Any]:
-        result: dict[str, Any] = {}
+    def _open_trades_by_pair(self) -> dict[str, dict[str, Any]]:
+        """Query open trades in a self-contained worker thread and return plain snapshots."""
+        result: dict[str, dict[str, Any]] = {}
+        has_session = getattr(Trade, "session", None) is not None
         try:
+            if has_session:
+                try:
+                    Trade.rollback()
+                except Exception:
+                    logger.debug("Trade.rollback skipped", exc_info=True)
             trades = Trade.get_open_trades()
+            for trade in trades:
+                pair = getattr(trade, "pair", None)
+                if not pair or pair in result:
+                    continue
+                result[pair] = {
+                    "is_short": bool(getattr(trade, "is_short", False)),
+                    "open_rate": getattr(trade, "open_rate", None),
+                    "leverage": getattr(trade, "leverage", None) or 1.0,
+                }
         except Exception:
             logger.debug("get_open_trades failed", exc_info=True)
-            return result
-        for trade in trades:
-            pair = getattr(trade, "pair", None)
-            if not pair:
-                continue
-            # Keep first open trade per pair for overlay.
-            if pair not in result:
-                result[pair] = trade
+        finally:
+            if has_session:
+                try:
+                    Trade.session.remove()
+                except Exception:
+                    logger.debug("Trade.session.remove skipped", exc_info=True)
         return result
 
     def _has_strategy_data(self, pair: str, strategy_tf: str | None) -> bool:
@@ -183,9 +204,13 @@ class MarketBrowserService:
         open_trades: dict[str, Any],
         strategy_tf: str | None,
         snapshot_ts_ms: int,
+        whitelist: frozenset[str] | None = None,
+        pool_set: frozenset[str] | None = None,
+        has_pool: bool | None = None,
+        market_matches: bool | None = None,
     ) -> dict[str, Any]:
-        # Always copy — never mutate shared cache objects.
-        out = deepcopy(item)
+        # Shallow copy — never mutate shared cache objects.
+        out = dict(item)
         defaults = {
             "in_active_whitelist": False,
             "in_pairlist_pool": None,
@@ -197,31 +222,46 @@ class MarketBrowserService:
             "strategy_timeframe": strategy_tf,
         }
         out.update(defaults)
-        if not include_bot_state or not self._market_matches_bot(market_type):
+        matches = (
+            self._market_matches_bot(market_type) if market_matches is None else market_matches
+        )
+        if not include_bot_state or not matches:
             return out
         # Delivery / options must never inherit perpetual/spot bot state by pair collision.
         if out.get("contract_type") not in ("spot", "perpetual"):
             return out
 
         pair = out.get("pair")
-        whitelist = list(getattr(self.bot, "active_pair_whitelist", None) or [])
-        pool = getattr(self.bot, "_pairlist_pool_snapshot", None)
-        in_whitelist = bool(pair and pair in whitelist)
+        wl = (
+            whitelist
+            if whitelist is not None
+            else frozenset(getattr(self.bot, "active_pair_whitelist", None) or [])
+        )
+        in_whitelist = bool(pair and pair in wl)
         out["in_active_whitelist"] = in_whitelist
-        if pool is None:
+        if has_pool is None:
+            pool = getattr(self.bot, "_pairlist_pool_snapshot", None)
+            has_pool = pool is not None
+            pool_set = frozenset(pool) if pool is not None else None
+        if not has_pool:
             out["in_pairlist_pool"] = None
         else:
-            out["in_pairlist_pool"] = bool(pair and pair in pool)
+            out["in_pairlist_pool"] = bool(pair and pool_set is not None and pair in pool_set)
 
         trade = open_trades.get(pair) if pair else None
         if trade is not None:
             out["has_open_trade"] = True
-            is_short = bool(getattr(trade, "is_short", False))
+            if isinstance(trade, dict):
+                is_short = bool(trade.get("is_short", False))
+                open_rate = trade.get("open_rate")
+                leverage = trade.get("leverage") or 1.0
+            else:
+                is_short = bool(getattr(trade, "is_short", False))
+                open_rate = getattr(trade, "open_rate", None)
+                leverage = getattr(trade, "leverage", None) or 1.0
             out["open_trade_side"] = "short" if is_short else "long"
             out["position_updated_at"] = snapshot_ts_ms
             last = out.get("last")
-            open_rate = getattr(trade, "open_rate", None)
-            leverage = getattr(trade, "leverage", None) or 1.0
             if last is not None and open_rate:
                 try:
                     lev = float(leverage)
@@ -233,7 +273,9 @@ class MarketBrowserService:
                 except (TypeError, ValueError, ZeroDivisionError):
                     out["open_trade_profit_pct"] = None
 
-        out["has_strategy_data"] = self._has_strategy_data(pair, strategy_tf) if pair else False
+        out["has_strategy_data"] = (
+            self._has_strategy_data(pair, strategy_tf) if (in_whitelist and pair) else False
+        )
         return out
 
     def _conversion_rates_from_spot_rows(
@@ -254,7 +296,7 @@ class MarketBrowserService:
                 price = float(last)
             except (TypeError, ValueError):
                 continue
-            if price <= 0:
+            if not math.isfinite(price) or price <= 0:
                 continue
             quote_asset = symbol.replace("USDT", "")
             rates[quote_asset] = price
@@ -269,19 +311,19 @@ class MarketBrowserService:
         return rates, rates_ts
 
     def _apply_conversion(self, item: dict[str, Any], rates: dict[str, float]) -> dict[str, Any]:
-        out = deepcopy(item)
+        out = dict(item)
         quote = out.get("quote")
         last = out.get("last")
         vol = out.get("quote_volume_24h")
         rate = rates.get(quote) if quote else None
         if quote == "USDT":
             rate = 1.0
-        if rate is None:
+        if rate is None or not math.isfinite(float(rate)):
             out["last_converted"] = None
             out["quote_volume_24h_converted"] = None
             return out
-        out["last_converted"] = None if last is None else float(last) * rate
-        out["quote_volume_24h_converted"] = None if vol is None else float(vol) * rate
+        out["last_converted"] = None if last is None else float(last) * float(rate)
+        out["quote_volume_24h_converted"] = None if vol is None else float(vol) * float(rate)
         return out
 
     @staticmethod
@@ -330,22 +372,34 @@ class MarketBrowserService:
         rates: dict[str, float],
         *,
         fx_expires_by_quote: dict[str, float] | None,
+        rates_ts: dict[str, int | None] | None = None,
         now_ms: int,
     ) -> tuple[dict[str, float], int | None]:
-        """Keep only non-USDT quotes whose per-quote fx_expires_at is still valid."""
+        """Keep only non-USDT quotes whose per-quote fx_expires_at is still valid.
+
+        ``conversion_rate_ts`` is the latest still-valid closeTime (not expiry).
+        """
         now = now_ms / 1000.0
         expires = fx_expires_by_quote or {}
+        ts_map = rates_ts or {}
         out: dict[str, float] = {"USDT": 1.0}
         newest_ts: int | None = None
         for quote, rate in (rates or {}).items():
             if quote == "USDT":
                 continue
+            if not math.isfinite(float(rate)):
+                continue
             exp = expires.get(quote)
             if exp is None or now >= float(exp):
                 continue
             out[quote] = rate
-            # Surrogate conversion_rate_ts for API: latest still-valid expiry origin.
-            newest_ts = int(exp * 1000) if newest_ts is None else max(newest_ts, int(exp * 1000))
+            ct = ts_map.get(quote)
+            if ct is not None:
+                try:
+                    ct_i = int(ct)
+                except (TypeError, ValueError):
+                    continue
+                newest_ts = ct_i if newest_ts is None else max(newest_ts, ct_i)
         return out, newest_ts
 
     @staticmethod
@@ -470,14 +524,15 @@ class MarketBrowserService:
     ) -> MarketTickersResponse:
         self._ensure_proxy_ok()
         self._validate_ticker_query(source, market_type, quote)
+        limiter = self.provider.limiter
         rate_key = f"binance:{market_type}"
         weight = WEIGHT_TICKER_SPOT if market_type == "spot" else WEIGHT_TICKER_USDM
-        snap = await binance_limiter.peek(rate_key, estimated_weight=weight)
+        snap = await limiter.peek(rate_key, estimated_weight=weight)
         ttl = ticker_ttl(market_type, snap.ttl_multiplier)
         cache_key = f"binance:tickers:{market_type}"
 
         # Cooldown / local weight exhaustion: do not penetrate upstream.
-        cooldown = await binance_limiter.cooldown_until(rate_key)
+        cooldown = await limiter.cooldown_until(rate_key, estimated_weight=weight)
         if not snap.allowed and snap.cooldown_until:
             cooldown = max(cooldown or 0.0, snap.cooldown_until)
         now = time.time()
@@ -491,7 +546,7 @@ class MarketBrowserService:
             else:
                 bundle = self._empty_ticker_bundle()
                 last_success_at = None
-            return self._build_tickers_response(
+            return await self._build_tickers_response(
                 market_type=market_type,
                 quote=quote,
                 include_bot_state=include_bot_state,
@@ -500,15 +555,44 @@ class MarketBrowserService:
                 last_success_at=last_success_at,
                 is_stale=True,
                 cooldown_until=int(cooldown * 1000),
-                error="cooldown",
+                error=snap.reason or "cooldown",
             )
 
+        # Warm spot FX via single-flight only when USDM caller actually needs non-USDT conversion.
+        if market_type == "usdm" and quote != "USDT":
+            spot_rates, _, _ = await self._spot_fx_rates_if_fresh()
+            if len(spot_rates) <= 1:
+                spot_snap = await limiter.peek("binance:spot", estimated_weight=WEIGHT_TICKER_SPOT)
+                if spot_snap.allowed:
+                    await ticker_cache.get_or_fetch(
+                        "binance:tickers:spot",
+                        ticker_ttl("spot", spot_snap.ttl_multiplier),
+                        lambda: self._fetch_ticker_bundle("spot"),
+                        negative_ttl_sec=NEGATIVE_CACHE_SEC,
+                    )
+
         entry = await ticker_cache.get_or_fetch(
-            cache_key, ttl, lambda: self._fetch_ticker_bundle(market_type)
+            cache_key,
+            ttl,
+            lambda: self._fetch_ticker_bundle(market_type),
+            negative_ttl_sec=NEGATIVE_CACHE_SEC,
         )
         bundle = entry.value or self._empty_ticker_bundle()
-        cooldown2 = await binance_limiter.cooldown_until(rate_key)
-        return self._build_tickers_response(
+        if (
+            market_type == "usdm"
+            and quote != "USDT"
+            and len(bundle.get("conversion_rates") or {}) <= 1
+        ):
+            fx_rates, fx_ts, fx_exp = await self._spot_fx_rates_if_fresh()
+            if len(fx_rates) > 1:
+                bundle = {
+                    **bundle,
+                    "conversion_rates": fx_rates,
+                    "conversion_rates_ts": fx_ts,
+                    "fx_expires_by_quote": fx_exp,
+                }
+        cooldown2 = await limiter.cooldown_until(rate_key, estimated_weight=weight)
+        return await self._build_tickers_response(
             market_type=market_type,
             quote=quote,
             include_bot_state=include_bot_state,
@@ -520,7 +604,7 @@ class MarketBrowserService:
             error=entry.error,
         )
 
-    def _build_tickers_response(
+    async def _build_tickers_response(
         self,
         *,
         market_type: str,
@@ -535,14 +619,26 @@ class MarketBrowserService:
     ) -> MarketTickersResponse:
         items_by_symbol: dict[str, dict[str, Any]] = bundle.get("items_by_symbol") or {}
         rates: dict[str, float] = bundle.get("conversion_rates") or {"USDT": 1.0}
+        rates_ts: dict[str, int | None] = bundle.get("conversion_rates_ts") or {"USDT": None}
         # Re-validate per-quote FX age at response time (B5).
         rates, conversion_ts = self._filter_rates_by_age(
             rates,
             fx_expires_by_quote=bundle.get("fx_expires_by_quote"),
+            rates_ts=rates_ts,
             now_ms=int(time.time() * 1000),
         )
-        open_trades = self._open_trades_by_pair() if include_bot_state else {}
-        strategy_tf = self.bot_context().strategy_timeframe
+        # DB work off the event loop (H8).
+        if include_bot_state:
+            open_trades = await asyncio.to_thread(self._open_trades_by_pair)
+        else:
+            open_trades = {}
+        ctx = self.bot_context()
+        strategy_tf = ctx.strategy_timeframe
+        whitelist = frozenset(getattr(self.bot, "active_pair_whitelist", None) or [])
+        pool = getattr(self.bot, "_pairlist_pool_snapshot", None)
+        has_pool = pool is not None
+        pool_set = frozenset(pool) if pool is not None else None
+        market_matches = self._market_matches_bot(market_type)
         # Position PnL must use last successful market snapshot time, not error retry time.
         snapshot_ts = last_success_at if last_success_at is not None else fetched_at
 
@@ -558,6 +654,10 @@ class MarketBrowserService:
                 open_trades=open_trades,
                 strategy_tf=strategy_tf,
                 snapshot_ts_ms=snapshot_ts,
+                whitelist=whitelist,
+                pool_set=pool_set,
+                has_pool=has_pool,
+                market_matches=market_matches,
             )
             items.append(MarketTickerItem.model_validate(overlaid))
 
@@ -594,6 +694,8 @@ class MarketBrowserService:
             # Validate instrument against catalog (422 for unknown id).
             meta = await self.provider.resolve_instrument(instrument_id)
         except UpstreamError as exc:
+            parsed_mt = instrument_id.split(":")[1] if ":" in instrument_id else "spot"
+            cd_err = await self.provider.limiter.cooldown_until(f"binance:{parsed_mt}")
             return MarketCandlesResponse(
                 instrument_id=instrument_id,
                 timeframe=timeframe,
@@ -603,7 +705,7 @@ class MarketBrowserService:
                 fetched_at=int(now * 1000),
                 last_success_at=None,
                 is_stale=True,
-                cooldown_until=None,
+                cooldown_until=int(cd_err * 1000) if cd_err else None,
                 is_last_closed=False,
                 data=[],
                 error=str(exc),
@@ -611,6 +713,8 @@ class MarketBrowserService:
 
         cache_key = f"binance:candles:{meta.instrument_id}:{timeframe}:{CANDLE_FETCH_LIMIT}"
         rate_key = f"binance:{meta.market_type}"
+        limiter = self.provider.limiter
+        req_weight = klines_weight(meta.market_type, CANDLE_FETCH_LIMIT)
 
         async def fetch() -> dict[str, Any]:
             rows, meta_info = await self.provider.fetch_klines(
@@ -620,7 +724,11 @@ class MarketBrowserService:
                 raise RuntimeError(meta_info.get("error") or "upstream_unavailable")
             return {"rows": rows, "meta": meta_info}
 
-        cooldown = await binance_limiter.cooldown_until(rate_key)
+        snap = await limiter.peek(rate_key, estimated_weight=req_weight)
+        ttl = CANDLE_TTL * max(1.0, snap.ttl_multiplier)
+        cooldown = await limiter.cooldown_until(rate_key, estimated_weight=req_weight)
+        if not snap.allowed and snap.cooldown_until:
+            cooldown = max(cooldown or 0.0, snap.cooldown_until)
         if cooldown and cooldown > now:
             entry = await candle_cache.get(cache_key)
             rows = (entry.value or {}).get("rows", []) if entry else []
@@ -640,15 +748,23 @@ class MarketBrowserService:
                 cooldown_until=int(cooldown * 1000),
                 is_last_closed=False,
                 data=sliced,
-                error="cooldown",
+                error=snap.reason or "cooldown",
             )
 
-        entry = await candle_cache.get_or_fetch(cache_key, 15.0, fetch)
+        entry = await candle_cache.get_or_fetch(
+            cache_key, ttl, fetch, negative_ttl_sec=NEGATIVE_CACHE_SEC
+        )
         payload = entry.value or {"rows": [], "meta": {}}
         rows = list(payload.get("rows") or [])
         meta_info = payload.get("meta") or {}
         sliced = rows[-limit:] if rows else []
-        cooldown2 = await binance_limiter.cooldown_until(rate_key)
+        cooldown2 = await limiter.cooldown_until(rate_key, estimated_weight=req_weight)
+        last_close_time = meta_info.get("last_close_time")
+        is_last_closed = (
+            bool(last_close_time < int(time.time() * 1000))
+            if isinstance(last_close_time, int)
+            else bool(meta_info.get("is_last_closed", False))
+        )
         return MarketCandlesResponse(
             instrument_id=meta.instrument_id,
             timeframe=timeframe,
@@ -659,24 +775,32 @@ class MarketBrowserService:
             last_success_at=(int(entry.last_success_at * 1000) if entry.last_success_at else None),
             is_stale=entry.error is not None,
             cooldown_until=int(cooldown2 * 1000) if cooldown2 else None,
-            is_last_closed=bool(meta_info.get("is_last_closed", False)),
+            is_last_closed=is_last_closed,
             data=sliced,
             error=entry.error,
         )
 
 
-_service_by_bot: dict[int, MarketBrowserService] = {}
+# Store service directly on rpc instance (tracked via WeakSet) so bot+rpc+service GC cleanly (M8).
+_registered_rpcs: weakref.WeakSet[Any] = weakref.WeakSet()
 
 
 def get_service(rpc: RPC) -> MarketBrowserService:
-    """Reuse one service instance per bot object identity (shared upstream client)."""
-    key = id(rpc._freqtrade) if getattr(rpc, "_freqtrade", None) is not None else id(rpc)
-    svc = _service_by_bot.get(key)
-    if svc is None or svc.rpc is not rpc:
-        svc = MarketBrowserService(rpc)
-        _service_by_bot[key] = svc
+    """Reuse one service instance per RPC object without preventing GC."""
+    svc = getattr(rpc, "_market_browser_service", None)
+    if isinstance(svc, MarketBrowserService) and svc.rpc is rpc:
+        return svc
+    svc = MarketBrowserService(rpc)
+    rpc._market_browser_service = svc  # type: ignore[attr-defined]
+    try:
+        _registered_rpcs.add(rpc)
+    except TypeError:
+        pass
     return svc
 
 
 def clear_service_cache() -> None:
-    _service_by_bot.clear()
+    for rpc in list(_registered_rpcs):
+        if hasattr(rpc, "_market_browser_service"):
+            delattr(rpc, "_market_browser_service")
+    _registered_rpcs.clear()

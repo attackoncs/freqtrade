@@ -167,12 +167,12 @@ def markets(
 def list_strategies(config=Depends(get_config)):
     """List available strategies (dry-run, live, and webserver)."""
     from freqtrade.resolvers.strategy_resolver import StrategyResolver
-    from freqtrade.rpc.api_server.strategy_rank import strategy_sort_key
 
     strategies = StrategyResolver.search_all_objects(
         config, False, config.get("recursive_strategy_search", False)
     )
-    strategies = sorted(strategies, key=lambda x: strategy_sort_key(x["name"]))
+    # Alphabetical order is the stable API contract (do not rank by external returns).
+    strategies = sorted(strategies, key=lambda x: x["name"])
     return {"strategies": [x["name"] for x in strategies]}
 
 

@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from freqtrade.rpc.api_server.market_browser.cache import exchange_info_cache
-from freqtrade.rpc.api_server.market_browser.proxy import MarketHttpProxy, UpstreamError
+from freqtrade.rpc.api_server.market_browser.cache import (
+    exchange_info_cache,
+    get_candle_fetch_semaphore,
+)
+from freqtrade.rpc.api_server.market_browser.proxy import (
+    MarketHttpProxy,
+    UpstreamError,
+    get_shared_proxy,
+)
 from freqtrade.rpc.api_server.market_browser.rate_limit import (
     WeightBudgetRateLimiter,
     binance_limiter,
@@ -42,8 +50,22 @@ CANDLE_TTL = 15.0
 
 WEIGHT_TICKER_SPOT = 80
 WEIGHT_TICKER_USDM = 40
-WEIGHT_KLINES = 5
-WEIGHT_EXCHANGE_INFO = 10
+# Spot klines weight is 2; USDM depends on limit (1/2/5/10).
+WEIGHT_KLINES = 2
+WEIGHT_EXCHANGE_INFO = 20
+WEIGHT_EXCHANGE_INFO_USDM = 1
+
+
+def klines_weight(market_type: str, limit: int) -> int:
+    if market_type == "spot":
+        return 2
+    if limit < 100:
+        return 1
+    if limit < 500:
+        return 2
+    if limit <= 1000:
+        return 5
+    return 10
 
 
 @dataclass(frozen=True)
@@ -72,9 +94,12 @@ def _safe_float(value: Any) -> float | None:
     if value is None or value == "":
         return None
     try:
-        return float(value)
+        parsed = float(value)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(parsed):
+        return None
+    return parsed
 
 
 def _parse_used_weight(headers: dict[str, str]) -> int | None:
@@ -103,10 +128,23 @@ class BinanceMarketProvider:
         self,
         proxy: MarketHttpProxy | None = None,
         limiter: WeightBudgetRateLimiter | None = None,
+        exchange_conf: dict[str, Any] | None = None,
     ) -> None:
-        # Caller should pass get_shared_proxy(...); avoid eager module-level clients.
-        self.proxy = proxy if proxy is not None else MarketHttpProxy(proxy_url=None)
+        # Prefer shared proxy so aclose_shared_proxies() can reclaim clients,
+        # and retain exchange_conf so recreation never falls back to direct HTTP.
+        self._proxy = proxy
+        self._exchange_conf = exchange_conf
         self.limiter = limiter or binance_limiter
+
+    @property
+    def proxy(self) -> MarketHttpProxy:
+        if self._proxy is None or self._proxy.is_closed:
+            self._proxy = get_shared_proxy(self._exchange_conf)
+        return self._proxy
+
+    @proxy.setter
+    def proxy(self, value: MarketHttpProxy | None) -> None:
+        self._proxy = value
 
     def _rate_key(self, market_type: str) -> str:
         return f"binance:{market_type}"
@@ -149,9 +187,11 @@ class BinanceMarketProvider:
         try:
             data, headers = await self.proxy.get_json(url, params=params)
         except UpstreamError as exc:
-            await self.limiter.release_reservation(
+            # Always observe weight on error responses; release reservation in same call.
+            await self.limiter.observe_headers(
                 rate_key,
-                snap.reserved,
+                used_weight=exc.used_weight,
+                reserved=snap.reserved,
                 window_started_at=snap.window_started_at,
             )
             if exc.status_code in (418, 429):
@@ -291,18 +331,19 @@ class BinanceMarketProvider:
         async def fetch() -> dict[str, InstrumentMeta]:
             if market_type == "spot":
                 path = "/api/v3/exchangeInfo"
+                weight = WEIGHT_EXCHANGE_INFO
             else:
                 path = "/fapi/v1/exchangeInfo"
-            data, _headers, _cd = await self._get(
-                market_type, path, estimated_weight=WEIGHT_EXCHANGE_INFO
-            )
+                weight = WEIGHT_EXCHANGE_INFO_USDM
+            data, _headers, _cd = await self._get(market_type, path, estimated_weight=weight)
             await self.limiter.apply_rate_limits_from_exchange_info(
                 self._rate_key(market_type), data if isinstance(data, dict) else {}
             )
             catalog: dict[str, InstrumentMeta] = {}
             symbols = data.get("symbols") if isinstance(data, dict) else None
-            if not isinstance(symbols, list):
-                return catalog
+            # Empty / malformed exchangeInfo must not be cached as success for 45m.
+            if not isinstance(symbols, list) or len(symbols) == 0:
+                raise UpstreamError("empty_exchange_info")
             for item in symbols:
                 if not isinstance(item, dict):
                     continue
@@ -313,9 +354,13 @@ class BinanceMarketProvider:
                 )
                 if meta is not None:
                     catalog[meta.symbol] = meta
+            if not catalog:
+                raise UpstreamError("empty_exchange_info")
             return catalog
 
-        entry = await exchange_info_cache.get_or_fetch(cache_key, EXCHANGE_INFO_TTL, fetch)
+        entry = await exchange_info_cache.get_or_fetch(
+            cache_key, EXCHANGE_INFO_TTL, fetch, negative_ttl_sec=8.0
+        )
         if entry.value is None:
             raise UpstreamError(entry.error or "exchangeInfo_unavailable")
         return entry.value
@@ -425,7 +470,8 @@ class BinanceMarketProvider:
         market_type = meta.market_type
         path = "/api/v3/klines" if market_type == "spot" else "/fapi/v1/klines"
         rate_key = self._rate_key(market_type)
-        cooldown = await self.limiter.cooldown_until(rate_key)
+        req_weight = klines_weight(market_type, limit)
+        cooldown = await self.limiter.cooldown_until(rate_key, estimated_weight=req_weight)
         now = time.time()
         if cooldown and cooldown > now:
             return [], {
@@ -438,14 +484,15 @@ class BinanceMarketProvider:
             }
 
         try:
-            data, _headers, _cd = await self._get(
-                market_type,
-                path,
-                params={"symbol": meta.symbol, "interval": interval, "limit": limit},
-                estimated_weight=WEIGHT_KLINES,
-            )
+            async with get_candle_fetch_semaphore():
+                data, _headers, _cd = await self._get(
+                    market_type,
+                    path,
+                    params={"symbol": meta.symbol, "interval": interval, "limit": limit},
+                    estimated_weight=req_weight,
+                )
         except UpstreamError as exc:
-            cooldown2 = await self.limiter.cooldown_until(rate_key)
+            cooldown2 = await self.limiter.cooldown_until(rate_key, estimated_weight=req_weight)
             return [], {
                 "fetched_at": int(time.time() * 1000),
                 "is_stale": True,
@@ -455,7 +502,7 @@ class BinanceMarketProvider:
                 "instrument_id": meta.instrument_id,
             }
 
-        rows: list[list[Any]] = []
+        parsed: list[tuple[list[Any], int | None]] = []
         if isinstance(data, list):
             for candle in data:
                 if not isinstance(candle, (list, tuple)) or len(candle) < 6:
@@ -467,31 +514,17 @@ class BinanceMarketProvider:
                     lo = float(candle[3])
                     c = float(candle[4])
                     v = float(candle[5])
+                    close_time = int(candle[6]) if len(candle) > 6 else None
                 except (TypeError, ValueError):
                     continue
-                rows.append([open_time, o, h, lo, c, v])
-        rows.sort(key=lambda x: x[0])
+                if not all(math.isfinite(x) for x in (o, h, lo, c, v)):
+                    continue
+                parsed.append(([open_time, o, h, lo, c, v], close_time))
+        parsed.sort(key=lambda x: x[0][0])
+        rows = [row for row, _ct in parsed]
         data_ts = rows[-1][0] if rows else None
-        is_last_closed = False
-        if rows and timeframe in TIMEFRAME_TO_INTERVAL:
-            # Heuristic: if close time of last candle is in the past relative to now for full bar.
-            last_open = rows[-1][0]
-            # Binance kline open_time; partial candle is still last row.
-            # Mark closed when next expected open is already past.
-            tf_ms = {
-                "1m": 60_000,
-                "5m": 300_000,
-                "15m": 900_000,
-                "30m": 1_800_000,
-                "1h": 3_600_000,
-                "2h": 7_200_000,
-                "4h": 14_400_000,
-                "6h": 21_600_000,
-                "12h": 43_200_000,
-                "1d": 86_400_000,
-                "1w": 604_800_000,
-            }.get(timeframe, 60_000)
-            is_last_closed = (last_open + tf_ms) <= _ms_now()
+        last_close_time = parsed[-1][1] if parsed else None
+        is_last_closed = last_close_time is not None and last_close_time < _ms_now()
 
         return rows, {
             "fetched_at": _ms_now(),
@@ -499,6 +532,7 @@ class BinanceMarketProvider:
             "cooldown_until": None,
             "error": None,
             "data_ts": data_ts,
+            "last_close_time": last_close_time,
             "is_last_closed": is_last_closed,
             "instrument_id": meta.instrument_id,
         }

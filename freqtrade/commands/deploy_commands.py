@@ -117,13 +117,18 @@ def start_install_ui(args: dict[str, Any]) -> None:
     curr_version = read_ui_version(dest_folder)
     has_ui = (dest_folder / "index.html").is_file()
 
+    import requests
+
     try:
         dl_url, latest_version = get_ui_download_url(
             args.get("ui_version"), args.get("ui_prerelease", False)
         )
-    except Exception as exc:
-        # Offline / DNS issues: still refresh the Chinese language pack if UI exists.
-        if has_ui and not args.get("erase_ui_only"):
+    except OperationalException:
+        # Invalid --ui-version must not be swallowed as "offline".
+        raise
+    except (requests.RequestException, OSError) as exc:
+        # Offline / DNS issues: refresh language pack only when version was not pinned.
+        if has_ui and not args.get("erase_ui_only") and not args.get("ui_version"):
             install_ui_language(dest_folder)
             logger.warning(
                 "Could not reach GitHub to check/download FreqUI (%s). "

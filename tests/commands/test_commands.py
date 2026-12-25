@@ -274,13 +274,15 @@ def test_list_timeframes(mocker, capsys):
         "Timeframes available for the exchange `Bybit`: 1m, 5m, 30m, 1h, 1d", captured.out
     )
 
-    # Test with --exchange bybit
+    # Test with --exchange bybit (ignore cwd user_data/config.json — P1).
     args = [
         "list-timeframes",
         "--exchange",
         "bybit",
     ]
-    start_list_timeframes(get_args(args))
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_timeframes(pargs)
     captured = capsys.readouterr()
     assert re.match(
         "Timeframes available for the exchange `Bybit`: 1m, 5m, 30m, 1h, 1d", captured.out
@@ -304,7 +306,9 @@ def test_list_timeframes(mocker, capsys):
         "--exchange",
         "binance",
     ]
-    start_list_timeframes(get_args(args))
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_timeframes(pargs)
     captured = capsys.readouterr()
     assert re.match(
         "Timeframes available for the exchange `Binance`: 1m, 5m, 15m, 30m, 1h, 6h, 12h, 1d, 3d",
@@ -332,7 +336,9 @@ def test_list_timeframes(mocker, capsys):
         "binance",
         "--one-column",
     ]
-    start_list_timeframes(get_args(args))
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_timeframes(pargs)
     captured = capsys.readouterr()
     assert re.search(r"^1m$", captured.out, re.MULTILINE)
     assert re.search(r"^5m$", captured.out, re.MULTILINE)
@@ -351,7 +357,9 @@ def test_list_timeframes(mocker, capsys):
         "--exchange",
         "binance",
     ]
-    start_list_timeframes(get_args(args))
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_timeframes(pargs)
     captured = capsys.readouterr()
     assert re.match(
         "Timeframes available for the exchange `Binance`: 1m, 5m, 15m",
@@ -365,7 +373,9 @@ def test_list_timeframes(mocker, capsys):
         "--trading-mode",
         "spot",
     ]
-    start_list_timeframes(get_args(args))
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_timeframes(pargs)
     captured = capsys.readouterr()
     assert re.match(
         "Timeframes available for the exchange `Binance`: 1m, 5m, 15m",
@@ -378,7 +388,9 @@ def test_list_timeframes(mocker, capsys):
         "--trading-mode",
         "futures",
     ]
-    start_list_timeframes(get_args(args))
+    pargs = get_args(args)
+    pargs["config"] = None
+    start_list_timeframes(pargs)
     captured = capsys.readouterr()
     assert re.match(
         "Timeframes available for the exchange `Binance`: 1m, 15m, 1h",
@@ -821,6 +833,15 @@ def test_start_install_ui(mocker):
     assert download_mock.call_count == 0
     assert language_mock.call_count == 1
 
+    # Invalid --ui-version must surface OperationalException (not swallowed as offline).
+    from freqtrade.exceptions import OperationalException
+
+    language_mock.reset_mock()
+    get_url_mock.side_effect = OperationalException("UI-Version not found.")
+    with pytest.raises(OperationalException, match="UI-Version not found"):
+        start_install_ui(get_args(["install-ui", "--ui-version", "v0.0.0-missing"]))
+    assert language_mock.call_count == 0
+
 
 def test_clean_ui_subdir(mocker, tmp_path, caplog):
     mocker.patch("freqtrade.commands.deploy_ui.Path.is_dir", side_effect=[True, True])
@@ -1197,45 +1218,33 @@ def test_start_convert_trades(mocker):
     assert convert_mock.call_count == 1
 
 
-def test_start_list_strategies(capsys):
-    args = [
-        "list-strategies",
-        "--strategy-path",
-        str(Path(__file__).parent.parent / "strategy" / "strats"),
-        "-1",
-    ]
-    pargs = get_args(args)
-    # pargs['config'] = None
-    start_list_strategies(pargs)
+def test_start_list_strategies(capsys, tmp_path):
+    strat_path = str(Path(__file__).parent.parent / "strategy" / "strats")
+    # Isolate from cwd user_data/config.json and user_data/strategies (P1).
+    isolated_user_data = str(tmp_path / "user_data")
+
+    def _pargs(extra: list[str]) -> dict:
+        args = ["list-strategies", "--strategy-path", strat_path, *extra]
+        pargs = get_args(args)
+        pargs["config"] = None
+        pargs["user_data_dir"] = isolated_user_data
+        return pargs
+
+    start_list_strategies(_pargs(["-1"]))
     captured = capsys.readouterr()
     assert "StrategyTestV2" in captured.out
     assert "strategy_test_v2.py" not in captured.out
     assert CURRENT_TEST_STRATEGY in captured.out
 
     # Test regular output
-    args = [
-        "list-strategies",
-        "--strategy-path",
-        str(Path(__file__).parent.parent / "strategy" / "strats"),
-        "--no-color",
-    ]
-    pargs = get_args(args)
-    # pargs['config'] = None
-    start_list_strategies(pargs)
+    start_list_strategies(_pargs(["--no-color"]))
     captured = capsys.readouterr()
     assert "StrategyTestV2" in captured.out
     assert "strategy_test_v2.py" in captured.out
     assert CURRENT_TEST_STRATEGY in captured.out
 
     # Test color output
-    args = [
-        "list-strategies",
-        "--strategy-path",
-        str(Path(__file__).parent.parent / "strategy" / "strats"),
-    ]
-    pargs = get_args(args)
-    # pargs['config'] = None
-    start_list_strategies(pargs)
+    start_list_strategies(_pargs([]))
     captured = capsys.readouterr()
     assert "StrategyTestV2" in captured.out
     assert "strategy_test_v2.py" in captured.out
@@ -1245,16 +1254,7 @@ def test_start_list_strategies(capsys):
     assert "TestStrategyNoImplements" not in captured.out
 
     # Test recursive
-    args = [
-        "list-strategies",
-        "--strategy-path",
-        str(Path(__file__).parent.parent / "strategy" / "strats"),
-        "--no-color",
-        "--recursive-strategy-search",
-    ]
-    pargs = get_args(args)
-    # pargs['config'] = None
-    start_list_strategies(pargs)
+    start_list_strategies(_pargs(["--no-color", "--recursive-strategy-search"]))
     captured = capsys.readouterr()
     assert "StrategyTestV2" in captured.out
     assert "strategy_test_v2.py" in captured.out

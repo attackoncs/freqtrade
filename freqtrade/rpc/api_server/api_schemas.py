@@ -655,6 +655,9 @@ class StrategySwitchResponse(BaseModel):
     strategy_timeframe: str | None = None
     timeframe_overridden: bool = False
     open_trades: int = 0
+    previous_state: str | None = None
+    reload_state: str | None = None
+    persisted: bool = True
 
 
 class StrategyMetaResponse(BaseModel):

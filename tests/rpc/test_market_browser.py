@@ -18,7 +18,12 @@ from freqtrade.persistence import Trade
 from freqtrade.rpc import RPC
 from freqtrade.rpc.api_server import ApiServer
 from freqtrade.rpc.api_server.api_auth import create_token
-from freqtrade.rpc.api_server.market_browser.cache import TtlCache, candle_cache, ticker_cache
+from freqtrade.rpc.api_server.market_browser.cache import (
+    TtlCache,
+    candle_cache,
+    exchange_info_cache,
+    ticker_cache,
+)
 from freqtrade.rpc.api_server.market_browser.providers.binance import BinanceMarketProvider
 from freqtrade.rpc.api_server.market_browser.proxy import (
     MarketHttpProxy,
@@ -27,7 +32,10 @@ from freqtrade.rpc.api_server.market_browser.proxy import (
     resolve_proxy_url,
     sanitize_proxy_url,
 )
-from freqtrade.rpc.api_server.market_browser.rate_limit import WeightBudgetRateLimiter
+from freqtrade.rpc.api_server.market_browser.rate_limit import (
+    WeightBudgetRateLimiter,
+    binance_limiter,
+)
 from freqtrade.rpc.api_server.market_browser.service import (
     FX_MAX_AGE_SEC,
     MarketBrowserService,
@@ -93,9 +101,15 @@ def mb_client(default_conf, mocker):
             apiserver.cleanup()
         ApiServer.shutdown()
         clear_service_cache()
-        # Reset shared caches between tests.
-        asyncio.get_event_loop().run_until_complete(ticker_cache.clear())
-        asyncio.get_event_loop().run_until_complete(candle_cache.clear())
+
+        # Reset shared caches / limiter between tests.
+        async def _reset() -> None:
+            await ticker_cache.clear()
+            await candle_cache.clear()
+            await exchange_info_cache.clear()
+            await binance_limiter.reset_all()
+
+        asyncio.run(_reset())
 
 
 def _sample_catalog_spot():
@@ -246,6 +260,7 @@ def mock_binance(mocker):
     from freqtrade.rpc.api_server.market_browser.providers.binance import (
         BinanceMarketProvider,
     )
+    from freqtrade.rpc.api_server.market_browser.rate_limit import binance_limiter
 
     provider = MagicMock()
     provider.get_catalog = get_catalog
@@ -255,6 +270,7 @@ def mock_binance(mocker):
     provider.map_ticker_row = lambda meta, row: BinanceMarketProvider.map_ticker_row(
         provider, meta, row
     )
+    provider.limiter = binance_limiter
     return provider
 
 
@@ -447,7 +463,7 @@ def test_candles_validation_and_singleflight(mb_client, mock_binance, mocker):
         )
         return r100, r1000
 
-    r100, r1000 = asyncio.get_event_loop().run_until_complete(parallel())
+    r100, r1000 = asyncio.run(parallel())
     assert calls["n"] == 1
     assert len(r100.data) == 100
     assert len(r1000.data) == 1000
@@ -486,21 +502,16 @@ def test_cooldown_returns_stale_without_upstream(mb_client, mock_binance, mocker
     )
     assert rc.status_code == 200
     assert rc.json()["last_success_at"] is not None
-    assert calls["n"] == 1
+    # USDM fetch may also warm spot FX (extra fetch_tickers_raw) when spot cache is cold.
+    assert calls["n"] >= 1
+    calls_after_warm = calls["n"]
 
-    # Trip cooldown on shared limiter
+    # Trip cooldown on provider limiter (service uses self.provider.limiter).
     limiter = WeightBudgetRateLimiter()
-    mocker.patch(
-        "freqtrade.rpc.api_server.market_browser.service.binance_limiter",
-        limiter,
-    )
-    # Also patch provider path used inside already-constructed... we re-get service each call.
-    asyncio.get_event_loop().run_until_complete(
-        limiter.trip_cooldown("binance:usdm", retry_after=60)
-    )
+    mock_binance.limiter = limiter
+    asyncio.run(limiter.trip_cooldown("binance:usdm", retry_after=60))
 
     # Need to clear nothing — cooldown path should skip fetch
-    # Re-bind get_service with same mock provider but service uses patched limiter
     def fake_get_service2(rpc_obj):
         return MarketBrowserService(rpc_obj, provider=mock_binance)
 
@@ -529,11 +540,9 @@ def test_cooldown_returns_stale_without_upstream(mb_client, mock_binance, mocker
             now=time.time() - 1,
         )
 
-    asyncio.get_event_loop().run_until_complete(seed())
+    asyncio.run(seed())
     # Preserve last_success_at from seed
-    entry = asyncio.get_event_loop().run_until_complete(
-        cache_mod.ticker_cache.get("binance:tickers:usdm")
-    )
+    entry = asyncio.run(cache_mod.ticker_cache.get("binance:tickers:usdm"))
     preserved = entry.last_success_at
 
     rc = client.get(
@@ -545,8 +554,8 @@ def test_cooldown_returns_stale_without_upstream(mb_client, mock_binance, mocker
     assert body["is_stale"] is True
     assert body["cooldown_until"] is not None
     assert body["error"] == "cooldown"
-    # Upstream not called again
-    assert calls["n"] == 1
+    # Upstream not called again while cooling down.
+    assert calls["n"] == calls_after_warm
     assert abs(body["last_success_at"] / 1000 - preserved) < 0.01
 
 
@@ -652,7 +661,7 @@ def test_ttl_cache_singleflight_cancel_waiter():
         assert entry.value == {"ok": True}
         assert calls["n"] == 1
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_ttl_cache_owner_cancel_does_not_deadlock():
@@ -679,7 +688,7 @@ def test_ttl_cache_owner_cancel_does_not_deadlock():
         assert entry.value == {"ok": True}
         assert calls["n"] == 1
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_ttl_cache_first_error_last_success_none():
@@ -690,7 +699,7 @@ def test_ttl_cache_first_error_last_success_none():
         assert entry.last_success_at is None
         assert entry.error == "boom"
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_delivery_pair_not_colliding_with_perpetual():
@@ -851,15 +860,22 @@ def test_proxy_trust_env_false_and_socks_fail_closed(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
 
-    # No proxy configured → direct client with trust_env=False.
+    # No proxy configured → direct client with trust_env=False, no redirects.
     assert resolve_proxy_url(None) is None
     direct = MarketHttpProxy(proxy_url=None)
     assert direct._client is not None
     assert direct._client._trust_env is False
+    assert direct._client.follow_redirects is False
 
     # HTTP proxy still works.
     http_url = "http://127.0.0.1:7890"
     assert sanitize_proxy_url(http_url) == http_url
+
+    # Unsupported schemes fail closed (no httpx ValueError leak).
+    with pytest.raises(ProxyConfigError):
+        sanitize_proxy_url("socks4://127.0.0.1:1080")
+    with pytest.raises(ProxyConfigError):
+        sanitize_proxy_url("127.0.0.1:7890")
 
     # Credentials must never appear in redacted form.
     secret = "socks5h://user:s3cret@127.0.0.1:7890"
@@ -889,6 +905,7 @@ def test_proxy_trust_env_false_and_socks_fail_closed(monkeypatch):
         assert resolved == secret
         proxy = MarketHttpProxy(proxy_url=resolved)
         assert proxy._client._trust_env is False
+        assert proxy._client.follow_redirects is False
 
 
 def test_rate_limit_hard_before_soft():
@@ -900,7 +917,7 @@ def test_rate_limit_hard_before_soft():
         assert snap.allowed is False
         assert snap.reason == "weight_exhausted"
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_rate_limit_window_roll_and_upstream_priority():
@@ -948,9 +965,9 @@ def test_rate_limit_window_roll_and_upstream_priority():
         snap4 = await limiter.check("binance:usdm", estimated_weight=1)
         assert snap4.allowed is True
 
-        # Concurrent reserve must not oversubscribe.
+        # Concurrent reserve must not oversubscribe (hard_budget_ratio=0.75 → cap 4500).
         await limiter.observe_headers(
-            "binance:usdm", used_weight=5950, weight_limit=6000, reserved=0
+            "binance:usdm", used_weight=4450, weight_limit=6000, reserved=0
         )
         # Clear residual reserved from previous check.
         state_key = "binance:usdm"
@@ -968,7 +985,7 @@ def test_rate_limit_window_roll_and_upstream_priority():
         assert peek.allowed is True
         assert peek.reserved == 0
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_fx_rates_expire_for_futures_conversion(mb_client, mock_binance):
@@ -1070,7 +1087,7 @@ def test_fx_rates_expire_for_futures_conversion(mb_client, mock_binance):
         assert missing["quote_volume_24h_converted"] is None
         assert missing["last"] == 10.0
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_candle_cache_capacity_and_stale_eviction():
@@ -1113,7 +1130,7 @@ def test_candle_cache_capacity_and_stale_eviction():
         await cache.clear()
         assert len(cache) == 0
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_has_strategy_data_badge_semantics(mb_client, mocker):
@@ -1187,7 +1204,7 @@ def test_rate_limit_monotonic_cooldown_and_weight():
         snap4 = await limiter.check("binance:spot", estimated_weight=80)
         assert snap4.allowed is True
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
 
 
 def test_cache_retention_uses_last_success_not_error_retries():
@@ -1205,10 +1222,13 @@ def test_cache_retention_uses_last_success_not_error_retries():
             assert cache._store["k"].fetched_at == t0 + 3500
             cache._evict_expired(t0 + 3500)
             assert "k" in cache._store
-        # Failure past max retention from last_success_at must evict (not extend life).
+        # Failure past max retention discards stale snapshot cleanly while allowing negative cache.
         await cache.set_error("k", "e2", keep_value=True, now=t0 + 7000)
         async with cache._lock:
-            assert "k" not in cache._store
+            assert "k" in cache._store
+            assert cache._store["k"].value is None
+            assert cache._store["k"].last_success_at is None
+            assert cache._store["k"].is_negative_fresh(8.0, t0 + 7001) is True
 
         # Never-succeeded error entries age from fetched_at.
         await cache.set_error("e", "boom", keep_value=False, now=t0)
@@ -1218,4 +1238,132 @@ def test_cache_retention_uses_last_success_not_error_retries():
             cache._evict_expired(t0 + 3601)
             assert "e" not in cache._store
 
-    asyncio.get_event_loop().run_until_complete(run())
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_binance_provider_catalog_and_klines_via_proxy(mocker):
+    """L4: exercise real BinanceMarketProvider paths (not MagicMock provider)."""
+    from freqtrade.rpc.api_server.market_browser.proxy import UpstreamError
+
+    await exchange_info_cache.clear()
+    await binance_limiter.reset_all()
+
+    proxy = MarketHttpProxy(proxy_url=None)
+    provider = BinanceMarketProvider(proxy=proxy, limiter=WeightBudgetRateLimiter())
+
+    async def empty_exchange_info(url, params=None):
+        return {"symbols": []}, {"x-mbx-used-weight-1m": "1"}
+
+    mocker.patch.object(proxy, "get_json", side_effect=empty_exchange_info)
+    with pytest.raises(UpstreamError, match=r"empty_exchange_info|exchangeInfo"):
+        await provider.get_catalog("spot")
+
+    await exchange_info_cache.clear()
+
+    async def ok_exchange_info(url, params=None):
+        return {
+            "symbols": [
+                {
+                    "status": "TRADING",
+                    "symbol": "BTCUSDT",
+                    "baseAsset": "BTC",
+                    "quoteAsset": "USDT",
+                    "isSpotTradingAllowed": True,
+                }
+            ]
+        }, {"x-mbx-used-weight-1m": "20"}
+
+    mocker.patch.object(proxy, "get_json", side_effect=ok_exchange_info)
+    catalog = await provider.get_catalog("spot")
+    assert "BTCUSDT" in catalog
+    assert catalog["BTCUSDT"].pair == "BTC/USDT"
+
+    now_ms = int(time.time() * 1000)
+    open_closed = now_ms - 120_000
+    close_closed = now_ms - 60_000
+    open_forming = now_ms - 30_000
+    close_forming = now_ms + 30_000
+
+    async def klines_closed(url, params=None):
+        return [
+            [open_closed, "1", "2", "0.5", "1.5", "10", close_closed],
+        ], {"x-mbx-used-weight-1m": "22"}
+
+    mocker.patch.object(proxy, "get_json", side_effect=klines_closed)
+    rows, meta = await provider.fetch_klines("binance:spot:BTCUSDT", "1h", 10)
+    assert len(rows) == 1
+    assert meta["is_last_closed"] is True
+    assert meta["data_ts"] == open_closed
+
+    async def klines_forming(url, params=None):
+        return [
+            [open_forming, "1", "2", "0.5", "1.5", "10", close_forming],
+        ], {"x-mbx-used-weight-1m": "24"}
+
+    mocker.patch.object(proxy, "get_json", side_effect=klines_forming)
+    _rows2, meta2 = await provider.fetch_klines("binance:spot:BTCUSDT", "1h", 10)
+    assert meta2["is_last_closed"] is False
+
+    await proxy.aclose()
+    await exchange_info_cache.clear()
+    await binance_limiter.reset_all()
+
+
+@pytest.mark.asyncio
+async def test_cache_clear_resolves_unstarted_waiter_without_deadlock():
+    """N1: clear() before _run_fetch enters try block must not deadlock waiters."""
+    cache = TtlCache(max_entries=8, max_stale_sec=60.0)
+
+    async def slow_fetch():
+        await asyncio.sleep(10)
+        return {"ok": True}
+
+    waiter = asyncio.create_task(cache.get_or_fetch("k", 10.0, slow_fetch))
+    await asyncio.sleep(0)
+    await cache.clear()
+    entry = await asyncio.wait_for(waiter, timeout=1.0)
+    assert entry.value is None
+    assert entry.error is not None
+
+
+@pytest.mark.asyncio
+async def test_rate_limiter_counts_estimated_weight_when_header_missing():
+    """H7/H10: missing X-MBX-USED-WEIGHT must still credit reserved weight."""
+    now = [120.0]
+    limiter = WeightBudgetRateLimiter(
+        default_weight_limit=10,
+        hard_budget_ratio=1.0,
+        time_fn=lambda: now[0],
+    )
+    snap1 = await limiter.check("k", estimated_weight=5, reserve=True)
+    assert snap1.allowed is True
+    await limiter.observe_headers(
+        "k", used_weight=None, reserved=5, window_started_at=snap1.window_started_at
+    )
+    snap2 = await limiter.check("k", estimated_weight=5, reserve=True)
+    assert snap2.allowed is True
+    await limiter.observe_headers(
+        "k", used_weight=None, reserved=5, window_started_at=snap2.window_started_at
+    )
+    snap3 = await limiter.check("k", estimated_weight=5, reserve=True)
+    assert snap3.allowed is False
+    cd = await limiter.cooldown_until("k", estimated_weight=5)
+    assert cd is not None and cd > now[0]
+
+
+@pytest.mark.asyncio
+async def test_provider_recreates_proxy_preserving_exchange_conf(mocker):
+    """M8/H9: recreating a closed proxy must retain exchange_conf, not fall back to direct."""
+    from freqtrade.rpc.api_server.market_browser.proxy import (
+        aclose_shared_proxies,
+        get_shared_proxy,
+    )
+
+    exchange_conf = {"ccxt_async_config": {"aiohttp_proxy": "http://127.0.0.1:7890"}}
+    proxy = get_shared_proxy(exchange_conf)
+    provider = BinanceMarketProvider(proxy=proxy, exchange_conf=exchange_conf)
+    assert provider.proxy.proxy_url == "http://127.0.0.1:7890"
+    await aclose_shared_proxies()
+    assert provider.proxy.proxy_url == "http://127.0.0.1:7890"
+    await aclose_shared_proxies()

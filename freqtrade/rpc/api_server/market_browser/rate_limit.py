@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from dataclasses import dataclass, field
 
@@ -36,8 +37,11 @@ class MarketRateState:
 class WeightBudgetRateLimiter:
     """Track Binance request-weight budget and hard cooldown after 429/418.
 
-    Local weight budget rolls with the upstream REQUEST_WEIGHT minute window.
+    Local weight budget rolls with the upstream REQUEST_WEIGHT minute window,
+    aligned to natural UTC boundaries (floor(now / window_sec) * window_sec).
     Upstream 429/418 cooldown is separate and always honored while active.
+
+    ``hard_budget_ratio`` reserves headroom on the shared IP for live trading.
     """
 
     def __init__(
@@ -45,15 +49,19 @@ class WeightBudgetRateLimiter:
         *,
         default_weight_limit: int = 1200,
         safety_ratio: float = 0.70,
+        hard_budget_ratio: float = 0.75,
         default_backoff_sec: float = 15.0,
         max_backoff_sec: float = 120.0,
+        max_retry_after_sec: float = 86400.0,
         window_sec: float = 60.0,
         time_fn=None,
     ) -> None:
         self.default_weight_limit = default_weight_limit
         self.safety_ratio = safety_ratio
+        self.hard_budget_ratio = hard_budget_ratio
         self.default_backoff_sec = default_backoff_sec
         self.max_backoff_sec = max_backoff_sec
+        self.max_retry_after_sec = max_retry_after_sec
         self.window_sec = window_sec
         self._time = time_fn or time.time
         self._lock = asyncio.Lock()
@@ -62,33 +70,49 @@ class WeightBudgetRateLimiter:
     def _now(self) -> float:
         return float(self._time())
 
+    def _aligned_window_start(self, now: float, window_sec: float) -> float:
+        if window_sec <= 0:
+            return now
+        return math.floor(now / window_sec) * window_sec
+
     def _state(self, key: str) -> MarketRateState:
         if key not in self._states:
+            now = self._now()
             self._states[key] = MarketRateState(
                 weight_limit=self.default_weight_limit,
                 window_sec=self.window_sec,
-                window_started_at=self._now(),
+                window_started_at=self._aligned_window_start(now, self.window_sec),
             )
         return self._states[key]
 
     def _roll_window_if_needed(self, state: MarketRateState, now: float) -> None:
-        elapsed = now - state.window_started_at
-        if elapsed < state.window_sec:
+        aligned = self._aligned_window_start(now, state.window_sec)
+        if aligned <= state.window_started_at:
             return
-        # Advance by whole windows so long sleeps fully reset.
-        windows = int(elapsed // state.window_sec)
-        if windows <= 0:
-            return
-        state.window_started_at += windows * state.window_sec
+        state.window_started_at = aligned
         state.used_weight = 0
         state.reserved_weight = 0
+
+    def _effective_cap(self, state: MarketRateState) -> int:
+        return max(1, int(state.weight_limit * self.hard_budget_ratio))
 
     def _effective_used(self, state: MarketRateState) -> int:
         return state.used_weight + state.reserved_weight
 
     def _ttl_multiplier(self, state: MarketRateState) -> float:
-        ratio = self._effective_used(state) / max(state.weight_limit, 1)
+        ratio = self._effective_used(state) / max(self._effective_cap(state), 1)
         return 2.0 if ratio >= self.safety_ratio else 1.0
+
+    def _sanitize_retry_after(self, retry_after: float | None) -> float | None:
+        if retry_after is None:
+            return None
+        try:
+            val = float(retry_after)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(val) or val <= 0:
+            return None
+        return min(val, self.max_retry_after_sec)
 
     async def peek(self, key: str, *, estimated_weight: int = 1) -> RateLimitSnapshot:
         """Read-only budget check (no reservation) — for TTL / cooldown gating."""
@@ -115,7 +139,8 @@ class WeightBudgetRateLimiter:
                     window_started_at=state.window_started_at,
                 )
 
-            remaining = state.weight_limit - self._effective_used(state)
+            cap = self._effective_cap(state)
+            remaining = cap - self._effective_used(state)
             if remaining < estimated_weight and self._effective_used(state) > 0:
                 # Soft local exhaustion: reject until window rolls — do NOT extend
                 # upstream_cooldown_until (that would permanently stick).
@@ -137,7 +162,7 @@ class WeightBudgetRateLimiter:
                 reserved = max(0, estimated_weight)
                 state.reserved_weight += reserved
             state.updated_at = now
-            ratio = self._effective_used(state) / max(state.weight_limit, 1)
+            ratio = self._effective_used(state) / max(cap, 1)
             soft = ratio >= self.safety_ratio
             return RateLimitSnapshot(
                 True,
@@ -193,6 +218,9 @@ class WeightBudgetRateLimiter:
             if used_weight is not None and same_window:
                 # Ignore out-of-order regressions within the same window.
                 state.used_weight = max(used_weight, state.used_weight)
+            elif reserved > 0 and same_window:
+                # Missing weight header: conservatively count the estimated weight.
+                state.used_weight += reserved
             if weight_limit is not None and weight_limit > 0:
                 state.weight_limit = weight_limit
             state.updated_at = now
@@ -231,6 +259,8 @@ class WeightBudgetRateLimiter:
                 state.weight_limit = limit
             if interval_sec and interval_sec > 0:
                 state.window_sec = interval_sec
+                # Re-align current window to the new size.
+                state.window_started_at = self._aligned_window_start(self._now(), state.window_sec)
             state.updated_at = self._now()
 
     async def trip_cooldown(
@@ -244,10 +274,15 @@ class WeightBudgetRateLimiter:
         now = self._now()
         async with self._lock:
             state = self._state(key)
-            if retry_after is not None and retry_after > 0:
-                delay = retry_after
+            sanitized = self._sanitize_retry_after(retry_after)
+            if sanitized is not None:
+                delay = sanitized
             else:
-                delay = state.backoff_sec
+                if status_code == 418:
+                    # IP ban: use a longer default than ordinary 429 backoff.
+                    delay = max(state.backoff_sec, min(self.max_backoff_sec, 60.0))
+                else:
+                    delay = state.backoff_sec
                 state.backoff_sec = min(self.max_backoff_sec, state.backoff_sec * 2)
             until = now + delay
             prev = state.upstream_cooldown_until
@@ -257,7 +292,7 @@ class WeightBudgetRateLimiter:
             state.updated_at = now
             return until
 
-    async def cooldown_until(self, key: str) -> float | None:
+    async def cooldown_until(self, key: str, *, estimated_weight: int = 1) -> float | None:
         now = self._now()
         async with self._lock:
             state = self._state(key)
@@ -265,8 +300,9 @@ class WeightBudgetRateLimiter:
             candidates: list[float] = []
             if state.upstream_cooldown_until and state.upstream_cooldown_until > now:
                 candidates.append(state.upstream_cooldown_until)
-            remaining = state.weight_limit - self._effective_used(state)
-            if remaining <= 0 and self._effective_used(state) > 0:
+            remaining = self._effective_cap(state) - self._effective_used(state)
+            needed = max(1, estimated_weight)
+            if remaining < needed and self._effective_used(state) > 0:
                 candidates.append(state.window_started_at + state.window_sec)
             return max(candidates) if candidates else None
 
@@ -275,6 +311,11 @@ class WeightBudgetRateLimiter:
             state = self._state(key)
             state.backoff_sec = self.default_backoff_sec
 
+    async def reset_all(self) -> None:
+        async with self._lock:
+            self._states.clear()
+
 
 # Shared limiter for Binance market browser traffic (spot + usdm keys).
-binance_limiter = WeightBudgetRateLimiter()
+# hard_budget_ratio leaves ~25% IP weight for live trading on the same egress.
+binance_limiter = WeightBudgetRateLimiter(hard_budget_ratio=0.75)

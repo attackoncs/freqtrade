@@ -106,8 +106,12 @@ function installLanguage(messages) {
     // Browsers with storage disabled can still switch for the current page.
   }
 
+  function own(obj, key) {
+    return Object.prototype.hasOwnProperty.call(obj, key);
+  }
+
   function translate(label) {
-    if (Object.hasOwn(messages, label)) return messages[label];
+    if (own(messages, label)) return messages[label];
     if (label.startsWith('Please verify that the bot is running, the Bot API is enabled')) {
       const ping = label.match(/https?:\/\/\S+\/api\/v1\/ping/);
       if (ping) return '请确认机器人已启动、API 已启用且地址可访问。可打开 ' + ping[0] + ' 检查连接。';
@@ -217,15 +221,32 @@ function installLanguage(messages) {
     else node.data = output;
   }
 
+  function clearHints() {
+    document.querySelectorAll('[data-ft-hint]').forEach((host) => {
+      const orig = host.getAttribute('data-ft-title-orig');
+      if (orig === '') host.removeAttribute('title');
+      else if (orig != null) host.setAttribute('title', orig);
+      host.removeAttribute('data-ft-hint');
+      host.removeAttribute('data-ft-title-orig');
+    });
+  }
+
   function explain(node, source) {
-    if (!chinese || node.nodeType !== Node.TEXT_NODE) return;
-    const hint = hints[source];
-    if (!hint) return;
+    if (node.nodeType !== Node.TEXT_NODE) return;
     const parent = node.parentElement;
     if (!parent || parent.closest(excluded)) return;
     // Metric names live in table cells. Attach the note to that cell so hovering the label works.
-    const host = parent.closest('td, th, [role="cell"], [role="rowheader"]') || parent;
+    const host = parent.closest('td, th, [role="cell"], [role="rowheader"], [role="columnheader"]')
+      || parent;
+    if (!chinese || !own(hints, source)) return;
+    const hint = hints[source];
+    if (!hint) return;
     if (host.getAttribute('data-ft-hint') === source && host.getAttribute('title') === hint) return;
+    if (!host.hasAttribute('data-ft-title-orig')) {
+      const priorTitle = originals.get(host)?.get('title')?.input;
+      const prev = priorTitle != null ? priorTitle : host.getAttribute('title');
+      host.setAttribute('data-ft-title-orig', prev == null ? '' : prev);
+    }
     host.setAttribute('data-ft-hint', source);
     host.setAttribute('title', hint);
   }
@@ -235,11 +256,20 @@ function installLanguage(messages) {
       const parent = node.parentElement;
       if (!parent || parent.closest(excluded)) return;
       const source = node.data.trim().replace(/\s+/g, ' ');
-      const inCell = parent.closest('td, th, [role="cell"], [role="rowheader"]')
-        && !parent.closest('button, label, a');
-      // Keep trade rows intact. Translate known metric labels/dynamic patterns and annotate hover notes in cells.
-      if (inCell && !Object.hasOwn(messages, source) && !Object.hasOwn(hints, source)
-          && !originals.has(node) && translate(source) === source) return;
+      const cellHost = parent.closest(
+        'td, th, [role="cell"], [role="rowheader"], [role="columnheader"]'
+      );
+      const inInteractive = parent.closest('button, label, a');
+      if (cellHost && !inInteractive) {
+        const isHeader = !!parent.closest('th, [role="columnheader"], [role="rowheader"]');
+        if (!isHeader) {
+          // Data cells: never rewrite text (bot/strategy/tag names). Hints only.
+          if (own(hints, source)) explain(node, source);
+          return;
+        }
+        // Headers: exact catalog keys only — never regex/dynamic patterns (H5).
+        if (!own(messages, source) && !own(hints, source) && !originals.has(node)) return;
+      }
       if (parent.matches('header span.me-2') && source !== 'No bot selected'
           && !originals.has(node)) return;
       update(node);
@@ -256,9 +286,10 @@ function installLanguage(messages) {
 
   const style = document.createElement('style');
   style.id = 'ft-language-style';
+  // Avoid hard-coding Vue scoped hashes; target empty drop-zones generically.
   style.textContent =
-    'html[lang="zh-CN"] .empty[data-v-727a363a]::after,' +
-    'html[lang="zh-CN"] .empty[data-v-727a363a]:after' +
+    'html[lang="zh-CN"] .empty::after,' +
+    'html[lang="zh-CN"] .empty:after' +
     '{content:"将交易对列表拖到此处"!important;text-transform:none!important}';
   document.head.appendChild(style);
 
@@ -280,6 +311,7 @@ function installLanguage(messages) {
     button.textContent = chinese ? 'English' : '中文';
     button.title = chinese ? 'Switch to English' : '切换为简体中文';
     mount();
+    if (!chinese) clearHints();
     visit(document.body);
   }
 
@@ -301,6 +333,13 @@ function installLanguage(messages) {
       if (record.type === 'childList') {
         for (const child of record.addedNodes) visit(child);
       } else if (record.type === 'attributes') {
+        if (
+          record.attributeName === 'title' &&
+          record.target.hasAttribute &&
+          record.target.hasAttribute('data-ft-hint')
+        ) {
+          continue;
+        }
         if (!record.target.closest(excluded)) update(record.target, record.attributeName);
       } else {
         visit(record.target);

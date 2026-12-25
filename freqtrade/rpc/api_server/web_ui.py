@@ -47,7 +47,8 @@ async def index_html(rest_of_path: str):
         # The language bundle is regenerated in place; do not let the browser keep a stale copy.
         headers = (
             {"Cache-Control": "no-cache"}
-            if filename.name in ("ft-language.js", "ft-strategy-switch.js", "ft-market-selector.js")
+            if filename.name
+            in ("index.html", "ft-language.js", "ft-strategy-switch.js", "ft-market-selector.js")
             else None
         )
         return FileResponse(str(filename), media_type=media_type, headers=headers)
@@ -55,5 +56,9 @@ async def index_html(rest_of_path: str):
     index_file = uibase / "index.html"
     if not index_file.is_file():
         return FileResponse(str(uibase.parent / "fallback_file.html"))
-    # Fall back to index.html, as indicated by vue router docs
-    return FileResponse(str(index_file))
+    # Fall back to index.html, as indicated by vue router docs.
+    # no-cache: install-ui injects script tags into index.html in place.
+    return FileResponse(
+        str(index_file),
+        headers={"Cache-Control": "no-cache"},
+    )

@@ -32,12 +32,17 @@ def install_ui_language(folder: Path) -> None:
     if "</head>" not in html:
         return
 
+    language_src = UI / "language.js"
+    if not language_src.is_file():
+        # Without the translator runtime, skip entirely (do not half-inject helpers).
+        return
+
     messages = {
         key: value
         for source in sorted(UI.glob("zh-*.json"))
         for key, value in json.loads(source.read_text(encoding="utf-8")).items()
     }
-    script = (UI / "language.js").read_text(encoding="utf-8")
+    script = language_src.read_text(encoding="utf-8")
     bundle = f"({script})({json.dumps(messages, ensure_ascii=False)});\n"
     assets = folder / "assets"
     assets.mkdir(exist_ok=True)

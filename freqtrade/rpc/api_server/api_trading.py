@@ -38,7 +38,7 @@ from freqtrade.rpc.api_server.api_schemas import (
     WalletHistoryResponse,
     WhitelistResponse,
 )
-from freqtrade.rpc.api_server.deps import get_config, get_rpc, is_trading_mode
+from freqtrade.rpc.api_server.deps import get_config, get_rpc
 from freqtrade.rpc.rpc import RPCException
 
 
@@ -359,7 +359,6 @@ def strategy_meta(strategy: StrategyName, rpc: RPC = Depends(get_rpc)):
     "/strategy/switch",
     response_model=StrategySwitchResponse,
     tags=["Bot-control"],
-    dependencies=[Depends(is_trading_mode)],
 )
 def switch_strategy(payload: StrategySwitchPayload, rpc: RPC = Depends(get_rpc)):
     """

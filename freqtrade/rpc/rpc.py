@@ -1,9 +1,11 @@
 """This module contains class to define a RPC communications"""
 
 import logging
+import threading
 from abc import abstractmethod
 from collections.abc import Generator, Sequence
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import psutil
@@ -68,6 +70,145 @@ from freqtrade.wallets import PositionWallet, Wallet
 
 
 logger = logging.getLogger(__name__)
+
+_STRATEGY_SWITCH_LOCK = threading.Lock()
+
+_STRATEGY_OVERRIDABLE_ATTRS: tuple[str, ...] = (
+    "minimal_roi",
+    "timeframe",
+    "stoploss",
+    "trailing_stop",
+    "trailing_stop_positive",
+    "trailing_stop_positive_offset",
+    "trailing_only_offset_is_reached",
+    "use_custom_stoploss",
+    "process_only_new_candles",
+    "order_types",
+    "order_time_in_force",
+    "stake_currency",
+    "stake_amount",
+    "startup_candle_count",
+    "unfilledtimeout",
+    "use_exit_signal",
+    "exit_profit_only",
+    "ignore_roi_if_entry_signal",
+    "exit_profit_offset",
+    "disable_dataframe_checks",
+    "ignore_buying_expired_candle_after",
+    "position_adjustment_enable",
+    "max_entry_position_adjustment",
+    "max_open_trades",
+)
+
+
+def _atomic_write_config(path: Path, data: dict[str, Any]) -> None:
+    """Atomically write JSON config, preserving symlink target and file mode."""
+    import os
+    import stat
+    import tempfile
+
+    import rapidjson
+
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    orig_mode = stat.S_IMODE(target.stat().st_mode) if target.exists() else None
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            rapidjson.dump(data, handle, indent=4)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if orig_mode is not None:
+            tmp_path.chmod(orig_mode)
+        tmp_path.replace(target)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _switch_config_roots(config: Config) -> list[str]:
+    """Return top-level config files in CLI order. Only the first is a write target."""
+    if "_config_roots" in config:
+        if "-" in config["_config_roots"]:
+            raise RPCException("Cannot persist a strategy switch with stdin configuration.")
+        return list(config["_config_roots"])
+    # Programmatic configurations may lack CLI metadata. Never guess with includes.
+    if "add_config_files" in config:
+        raise RPCException("Cannot identify primary config file with nested includes.")
+    return list(reversed(config.get("config_files") or []))
+
+
+def _persist_switch_config(
+    config: Config,
+    strategy: str,
+    effective_tf: str | None,
+    pair_whitelist: list[str] | None,
+) -> bool:
+    """Validate merged outcome and atomically update only the bot's primary config file."""
+    from freqtrade.configuration.environment_vars import environment_vars_to_dict
+    from freqtrade.configuration.load_config import load_file, load_from_files
+    from freqtrade.misc import deep_merge_dicts
+
+    config_files = _switch_config_roots(config)
+    if not config_files:
+        if effective_tf or pair_whitelist is not None:
+            raise RPCException(
+                "No writable config file; cannot persist timeframe or pair_whitelist. "
+                "Pass --config or omit those fields to switch strategy in-memory only."
+            )
+        return False
+
+    primary = Path(config_files[0])
+    try:
+        raw = load_file(primary)
+        env = environment_vars_to_dict()
+        current = deep_merge_dicts(env, load_from_files(config_files, first_config=raw))
+        current.setdefault("internals", {})
+    except Exception as exc:
+        raise RPCException("Failed to read strategy switch configuration.") from exc
+
+    original = config.get("original_config") or {}
+    if original.get("config_files") and current != original:
+        raise RPCException("Configuration changed since startup. Reload before switching.")
+
+    raw["strategy"] = strategy
+    if effective_tf:
+        raw["timeframe"] = effective_tf
+    else:
+        raw.pop("timeframe", None)
+    if pair_whitelist is not None:
+        raw.setdefault("exchange", {})
+        raw["exchange"]["pair_whitelist"] = list(pair_whitelist)
+
+    try:
+        merged = deep_merge_dicts(env, load_from_files(config_files, first_config=raw))
+    except Exception as exc:
+        raise RPCException("Failed to verify merged config.") from exc
+
+    shadowed = "shadowed by another config file or environment variable."
+    if merged.get("strategy") != strategy:
+        raise RPCException(f"Strategy switch rejected: 'strategy' is {shadowed}")
+    if (effective_tf is None and "timeframe" in merged) or (
+        effective_tf is not None and merged.get("timeframe") != effective_tf
+    ):
+        raise RPCException(f"Strategy switch rejected: 'timeframe' is {shadowed}")
+    if pair_whitelist is not None and merged.get("exchange", {}).get("pair_whitelist") != list(
+        pair_whitelist
+    ):
+        raise RPCException(f"Strategy switch rejected: 'pair_whitelist' is {shadowed}")
+
+    try:
+        _atomic_write_config(primary, raw)
+    except OSError as exc:
+        raise RPCException(f"Failed to write config '{primary}': {exc}") from exc
+    return True
 
 
 class RPCException(Exception):
@@ -977,8 +1118,19 @@ class RPC:
             "note": "Simulated balances" if self._freqtrade.config["dry_run"] else "",
         }
 
+    def _queue_switch_state(self, state: State) -> bool:
+        """Keep a pending strategy reload intact and honor the latest state command."""
+        from freqtrade.configuration.runtime_overrides import get_state_override, set_state_override
+
+        if self._freqtrade.state != State.RELOAD_CONFIG or get_state_override() is None:
+            return False
+        set_state_override(state.name)
+        return True
+
     def _rpc_start(self) -> dict[str, str]:
         """Handler for start"""
+        if self._queue_switch_state(State.RUNNING):
+            return {"status": "Starting trader after strategy reload ..."}
         if self._freqtrade.state == State.RUNNING:
             return {"status": "already running"}
 
@@ -987,6 +1139,8 @@ class RPC:
 
     def _rpc_stop(self) -> dict[str, str]:
         """Handler for stop"""
+        if self._queue_switch_state(State.STOPPED):
+            return {"status": "Trader will remain stopped after strategy reload."}
         if self._freqtrade.state != State.STOPPED:
             self._freqtrade.state = State.STOPPED
             return {"status": "stopping trader ..."}
@@ -995,6 +1149,8 @@ class RPC:
 
     def _rpc_reload_config(self) -> dict[str, str]:
         """Handler for reload_config."""
+        if _STRATEGY_SWITCH_LOCK.locked():
+            raise RPCException("A strategy switch is already in progress.")
         self._freqtrade.state = State.RELOAD_CONFIG
         return {"status": "Reloading config ..."}
 
@@ -1004,17 +1160,12 @@ class RPC:
 
         from freqtrade.resolvers.strategy_resolver import StrategyResolver
 
-        strategies = StrategyResolver.search_all_objects(
-            self._config, False, self._config.get("recursive_strategy_search", False)
-        )
-        if not any(s.get("name") == strategy for s in strategies):
-            raise RPCException(f"Strategy '{strategy}' not found.")
-
         cfg = deepcopy(self._config)
         cfg["strategy"] = strategy
         # Avoid config timeframe overriding the class default for meta inspection.
         cfg.pop("timeframe", None)
         try:
+            # Load only the requested strategy — avoid search_all_objects in live process.
             strat = StrategyResolver._load_strategy(
                 strategy, config=cfg, extra_dir=cfg.get("strategy_path")
             )
@@ -1029,6 +1180,68 @@ class RPC:
             "can_short": bool(getattr(strat, "can_short", False)),
         }
 
+    def _validate_switch_candidate(
+        self,
+        strategy: str,
+        timeframe: str | None,
+        pair_whitelist: list[str] | None,
+    ) -> tuple[str | None, str | None, bool]:
+        """Pre-validate target strategy/config without mutating disk or live exchange state."""
+        from copy import deepcopy
+
+        from freqtrade.configuration import validate_config_consistency
+        from freqtrade.exceptions import ConfigurationError, OperationalException
+        from freqtrade.resolvers.strategy_resolver import StrategyResolver
+
+        trial = deepcopy(self._config)
+        orig_cfg = self._config.get("original_config")
+        if isinstance(orig_cfg, dict) and orig_cfg:
+            for attr in _STRATEGY_OVERRIDABLE_ATTRS:
+                if attr in orig_cfg:
+                    trial[attr] = deepcopy(orig_cfg[attr])
+                else:
+                    trial.pop(attr, None)
+        trial["strategy"] = strategy
+        if timeframe:
+            trial["timeframe"] = timeframe
+        else:
+            trial.pop("timeframe", None)
+        if pair_whitelist is not None:
+            trial.setdefault("exchange", {})
+            trial["exchange"]["pair_whitelist"] = list(pair_whitelist)
+
+        try:
+            strat_obj = StrategyResolver.load_strategy(trial)
+        except (ConfigurationError, OperationalException, ImportError) as exc:
+            raise RPCException(f"Strategy switch rejected: {exc}") from exc
+        except Exception as exc:
+            raise RPCException(f"Failed to load strategy '{strategy}': {exc}") from exc
+
+        # StrategyResolver skips config overrides for read-only properties.
+        if timeframe and trial.get("timeframe") != timeframe:
+            raise RPCException("Strategy switch rejected: strategy timeframe is read-only.")
+        strategy_timeframe = getattr(type(strat_obj), "timeframe", None)
+        if not timeframe or isinstance(strategy_timeframe, property):
+            strategy_timeframe = getattr(strat_obj, "timeframe", None)
+        timeframe_overridden = bool(
+            timeframe and strategy_timeframe and timeframe != strategy_timeframe
+        )
+        final_tf = trial.get("timeframe") or strategy_timeframe
+
+        ex = self._freqtrade.exchange
+        orig_startup = ex._startup_candle_count
+        orig_calls = ex.required_candle_call_count
+        try:
+            validate_config_consistency(trial)
+            ex.validate_config(trial)
+        except (ConfigurationError, OperationalException) as exc:
+            raise RPCException(f"Strategy switch rejected: {exc}") from exc
+        finally:
+            ex._startup_candle_count = orig_startup
+            ex.required_candle_call_count = orig_calls
+
+        return strategy_timeframe, final_tf, timeframe_overridden
+
     def _rpc_switch_strategy(
         self,
         strategy: str,
@@ -1037,94 +1250,91 @@ class RPC:
     ) -> dict[str, Any]:
         """
         Persist strategy (/optional timeframe & pairs) and reload the bot.
-        Dry-run and live share this path — it reloads real strategy code, not only the UI.
+        Validates compatibility before any disk write and preserves current run state.
         """
-        import json
-        from copy import deepcopy
-        from pathlib import Path
-
-        from freqtrade.configuration.runtime_overrides import set_strategy_override
+        from freqtrade.configuration.runtime_overrides import (
+            set_state_override,
+            set_strategy_override,
+        )
         from freqtrade.persistence import Trade
-        from freqtrade.resolvers.strategy_resolver import StrategyResolver
 
-        strategies = StrategyResolver.search_all_objects(
-            self._config, False, self._config.get("recursive_strategy_search", False)
-        )
-        if not any(s.get("name") == strategy for s in strategies):
-            raise RPCException(f"Strategy '{strategy}' not found.")
+        if not _STRATEGY_SWITCH_LOCK.acquire(blocking=False):
+            raise RPCException("Another strategy switch is already in progress.")
 
-        meta_cfg = deepcopy(self._config)
-        meta_cfg["strategy"] = strategy
-        meta_cfg.pop("timeframe", None)
-        strat_obj = StrategyResolver._load_strategy(
-            strategy, config=meta_cfg, extra_dir=meta_cfg.get("strategy_path")
-        )
-        strategy_timeframe = getattr(strat_obj, "timeframe", None)
+        try:
+            if self._freqtrade.state == State.RELOAD_CONFIG:
+                raise RPCException("Config reload already in progress.")
+            if pair_whitelist is not None and len(pair_whitelist) < 1:
+                raise RPCException("pair_whitelist must contain at least one pair.")
 
-        if pair_whitelist is not None and len(pair_whitelist) < 1:
-            raise RPCException("pair_whitelist must contain at least one pair.")
+            strategy_timeframe, final_tf, timeframe_overridden = self._validate_switch_candidate(
+                strategy, timeframe, pair_whitelist
+            )
+            effective_tf = timeframe if timeframe else None
 
-        timeframe_overridden = False
-        effective_tf = timeframe
-        if timeframe and strategy_timeframe and timeframe != strategy_timeframe:
-            timeframe_overridden = True
-        if not timeframe:
-            # Prefer strategy default; clear config override on persist.
-            effective_tf = None
-
-        # Persist into the primary config file so restarts keep the choice.
-        config_files = self._config.get("config_files") or []
-        persisted_whitelist = list(
-            self._config.get("exchange", {}).get("pair_whitelist")
-            or self._freqtrade.active_pair_whitelist
-        )
-        if config_files:
-            cfg_path = Path(config_files[0])
-            if cfg_path.is_file():
-                raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-                raw["strategy"] = strategy
-                if effective_tf:
-                    raw["timeframe"] = effective_tf
-                else:
-                    raw.pop("timeframe", None)
-                if pair_whitelist is not None:
-                    raw.setdefault("exchange", {})
-                    raw["exchange"]["pair_whitelist"] = pair_whitelist
-                    persisted_whitelist = list(pair_whitelist)
-                cfg_path.write_text(
-                    json.dumps(raw, indent=4, ensure_ascii=False) + "\n", encoding="utf-8"
+            persisted_whitelist = (
+                list(pair_whitelist)
+                if pair_whitelist is not None
+                else list(
+                    self._config.get("exchange", {}).get("pair_whitelist")
+                    or self._freqtrade.active_pair_whitelist
                 )
-
-        set_strategy_override(strategy)
-        open_trades = Trade.get_open_trade_count()
-        self._freqtrade.state = State.RELOAD_CONFIG
-
-        final_tf = effective_tf or strategy_timeframe
-        status = (
-            f"Switching to {strategy} (timeframe={final_tf or 'n/a'}), reloading bot process ..."
-        )
-        if timeframe_overridden:
-            status += (
-                f" Note: strategy code defaults to {strategy_timeframe}; "
-                f"config override {effective_tf} will be applied."
             )
-        if open_trades:
-            status += (
-                f" Note: {open_trades} open trade(s) are kept in the DB; "
-                "after reload, exit handling follows the NEW strategy."
+
+            open_trades = Trade.get_open_trade_count()
+            if self._freqtrade.state == State.RELOAD_CONFIG:
+                raise RPCException("Config reload already in progress.")
+            persisted = _persist_switch_config(self._config, strategy, effective_tf, pair_whitelist)
+            previous_state = self._freqtrade.state.name
+            preserve_state = (
+                previous_state
+                if previous_state in (State.RUNNING.name, State.PAUSED.name, State.STOPPED.name)
+                else State.STOPPED.name
             )
-        return {
-            "status": status,
-            "strategy": strategy,
-            "timeframe": final_tf,
-            "pair_whitelist": persisted_whitelist,
-            "strategy_timeframe": strategy_timeframe,
-            "timeframe_overridden": timeframe_overridden,
-            "open_trades": open_trades,
-        }
+            # Arm runtime overrides only after all fallible checks/DB reads succeed.
+            set_strategy_override(strategy)
+            set_state_override(preserve_state.lower())
+            self._freqtrade.state = State.RELOAD_CONFIG
+
+            notes: list[str] = []
+            if timeframe_overridden:
+                notes.append(
+                    f"Note: strategy code defaults to {strategy_timeframe}; "
+                    f"config override {effective_tf} will be applied."
+                )
+            if open_trades:
+                notes.append(
+                    f"Note: {open_trades} open trade(s) are kept in the DB; "
+                    "after reload, exit handling follows the NEW strategy."
+                )
+            if not persisted:
+                notes.append("Note: strategy override is in-memory only for this reload.")
+            status = (
+                f"Switching to {strategy} (timeframe={final_tf or 'n/a'}), "
+                f"reloading bot process (preserving state: {preserve_state}) ..."
+            )
+            if notes:
+                status = f"{status} {' '.join(notes)}"
+
+            return {
+                "status": status,
+                "strategy": strategy,
+                "timeframe": final_tf,
+                "pair_whitelist": persisted_whitelist,
+                "strategy_timeframe": strategy_timeframe,
+                "timeframe_overridden": timeframe_overridden,
+                "open_trades": open_trades,
+                "previous_state": previous_state,
+                "reload_state": preserve_state,
+                "persisted": persisted,
+            }
+        finally:
+            _STRATEGY_SWITCH_LOCK.release()
 
     def _rpc_pause(self) -> dict[str, str]:
         """Pause trading (stop entering new trades), but handle open trades gracefully."""
+        if self._queue_switch_state(State.PAUSED):
+            return {"status": "Trader will be paused after strategy reload."}
         if self._freqtrade.state == State.RUNNING:
             self._freqtrade.state = State.PAUSED
 
@@ -1617,8 +1827,9 @@ class RPC:
             buffer = bufferHandler.buffer
         records = [
             [
-                # Show log time in local timezone (e.g. Asia/Shanghai) for UI/API consumers.
-                format_date(dt_from_ts(r.created).astimezone(tzlocal())),
+                # Keep formatted log time in UTC to match logs[i][1] and site-wide API contract.
+                # Clients should localize via the millisecond timestamp when needed.
+                format_date(dt_from_ts(r.created)),
                 r.created * 1000,
                 r.name,
                 r.levelname,

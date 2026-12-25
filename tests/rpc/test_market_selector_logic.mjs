@@ -53,20 +53,33 @@ assert(src.includes('Promise.allSettled'), 'B4 favorites uses allSettled');
 assert(src.includes('if (ok && !authDead) loadTickers()'), 'A2 caps ok gates tickers');
 assert(src.includes('return true;'), 'A2 loadCapabilities returns bool success');
 assert(!/fmtNum\(c\[[1-4]\],\s*4\)/.test(src), 'B6 chart OHLC not forced to 4 decimals');
+assert(src.includes('itemsByMarket'), 'M9 per-market item retention');
+assert(src.includes('MAX_READONLY_CANDLES = 2000'), 'L3 readonly candle cap');
+assert(src.includes('findChartContainer'), 'H6 chart container helper');
+assert(src.includes('contains(refresh)'), 'H6 skips parents wrapping Refresh chart');
+assert(src.includes('bot.availablePairs || bot.whitelist'), 'L4 prefers availablePairs then whitelist');
+assert(src.includes('authDeadToken'), 'H6/A2 token-scoped auth recovery');
+assert(src.includes('slice(-MAX_READONLY_CANDLES)'), 'L3 candles truncated to cap');
 
-// --- Pure helper mirrors ---
-function fmtNum(v, digits) {
-  if (v === null || v === undefined || Number.isNaN(v)) return '--';
-  const n = Number(v);
-  if (!Number.isFinite(n)) return '--';
-  if (n === 0) return '0';
-  const abs = Math.abs(n);
-  if (abs >= 1000) return n.toLocaleString(undefined, { maximumFractionDigits: digits || 2 });
-  if (digits != null) return n.toFixed(digits);
-  if (abs >= 1) return n.toFixed(4);
-  if (abs >= 0.0001) return n.toFixed(6);
-  return n.toPrecision(4);
+// --- Execute pure fmtNum from source (L4); closure helpers stay as mirrors ---
+function extractFn(name) {
+  const re = new RegExp(`function ${name}\\s*\\([^)]*\\)\\s*\\{`);
+  const m = re.exec(src);
+  if (!m) throw new Error(`cannot find function ${name}`);
+  let i = m.index + m[0].length;
+  let depth = 1;
+  while (i < src.length && depth > 0) {
+    const ch = src[i++];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+  }
+  const body = src.slice(m.index, i);
+  // eslint-disable-next-line no-new-func
+  return new Function(`${body}; return ${name};`)();
 }
+
+const fmtNum = extractFn('fmtNum');
+assert(typeof fmtNum === 'function', 'extracted fmtNum from source');
 
 assert(fmtNum(null) === '--', 'fmtNum null');
 assert(fmtNum(0) === '0', 'fmtNum true zero');
@@ -74,6 +87,7 @@ assert(fmtNum(0.00000123) !== '0.0000', 'fmtNum tiny price not zero');
 assert(fmtNum(0.00000123) !== '0', 'fmtNum tiny is not plain zero');
 assert(String(fmtNum(0.00000123)).includes('123'), 'fmtNum tiny keeps significant digits');
 
+// Mirror of closure-bound helpers (same branches as source).
 function useConvertedDisplay(activeTab, quoteFilter) {
   if (activeTab === 'favorites') return true;
   return quoteFilter === 'ALL';

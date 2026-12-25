@@ -11,6 +11,7 @@ This intentionally does NOT go through Freqtrade's Exchange / get_rate path.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 from typing import Any
@@ -26,6 +27,10 @@ DEFAULT_HEADERS = {
     "User-Agent": "freqtrade-market-browser/1.0",
     "Accept": "application/json",
 }
+
+# Explicit scheme whitelist — rejects socks4 / bare host that would raise in httpx.
+_ALLOWED_PROXY_SCHEMES = frozenset({"http", "https", "socks5", "socks5h"})
+_MAX_RETRY_AFTER_SEC = 86400.0
 
 
 class UpstreamError(Exception):
@@ -56,13 +61,11 @@ class ProxyConfigError(Exception):
 
 
 def _first_proxy_from_mapping(proxies: Any) -> str | None:
+    """Only accept well-known proxy mapping keys — never arbitrary values()."""
     if not isinstance(proxies, dict):
         return None
     for key in ("https", "http", "all", "https://", "http://", "all://"):
         value = proxies.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    for value in proxies.values():
         if isinstance(value, str) and value.strip():
             return value.strip()
     return None
@@ -78,17 +81,19 @@ def _socksio_available() -> bool:
 
 
 def redact_proxy_url(proxy_url: str | None) -> str:
-    """Return scheme://[user:***@]host:port without password or query secrets."""
+    """Return scheme://***@host:port without password or query secrets."""
     if not proxy_url:
         return ""
     raw = proxy_url.strip()
+    if "://" not in raw:
+        return "<unparseable-proxy>"
     try:
         parsed = urlparse(raw)
+        scheme = parsed.scheme or "proxy"
+        host = parsed.hostname or "?"
+        port = f":{parsed.port}" if parsed.port else ""
     except Exception:
         return "<unparseable-proxy>"
-    scheme = parsed.scheme or "proxy"
-    host = parsed.hostname or "?"
-    port = f":{parsed.port}" if parsed.port else ""
     if parsed.username is not None:
         return f"{scheme}://***@{host}{port}"
     return f"{scheme}://{host}{port}"
@@ -100,12 +105,30 @@ def _is_socks_url(proxy_url: str) -> bool:
 
 
 def sanitize_proxy_url(proxy_url: str | None) -> str | None:
-    """Validate proxy URL. SOCKS without socksio raises ProxyConfigError (fail-closed)."""
+    """Validate proxy URL. Unknown schemes / SOCKS without socksio → ProxyConfigError."""
     if not proxy_url:
         return None
     cleaned = proxy_url.strip()
     if not cleaned:
         return None
+
+    try:
+        parsed = urlparse(cleaned)
+        scheme = (parsed.scheme or "").lower()
+        _hostname = parsed.hostname
+        _port = parsed.port
+    except Exception as exc:
+        raise ProxyConfigError("invalid_proxy_url", redacted="<unparseable-proxy>") from exc
+
+    if not scheme or scheme not in _ALLOWED_PROXY_SCHEMES:
+        redacted = redact_proxy_url(cleaned)
+        raise ProxyConfigError(
+            f"unsupported_proxy_scheme:{redacted}",
+            redacted=redacted,
+        )
+    if not _hostname:
+        raise ProxyConfigError("invalid_proxy_url", redacted=redact_proxy_url(cleaned))
+
     if _is_socks_url(cleaned) and not _socksio_available():
         redacted = redact_proxy_url(cleaned)
         logger.error(
@@ -148,7 +171,8 @@ def resolve_proxy_url(exchange_conf: dict[str, Any] | None = None) -> str | None
     2. exchange.ccxt_config (same keys)
     3. environment HTTPS_PROXY / HTTP_PROXY / ALL_PROXY
 
-    Raises ProxyConfigError when a SOCKS proxy is configured but socksio is missing.
+    Raises ProxyConfigError when a SOCKS proxy is configured but socksio is missing,
+    or when the scheme is not in the allowlist.
     """
     conf = exchange_conf or {}
     for section in ("ccxt_async_config", "ccxt_config"):
@@ -176,9 +200,12 @@ def _parse_retry_after(headers: httpx.Headers) -> float | None:
     if not raw:
         return None
     try:
-        return float(raw)
+        val = float(raw)
     except ValueError:
         return None
+    if not math.isfinite(val) or val <= 0:
+        return None
+    return min(val, _MAX_RETRY_AFTER_SEC)
 
 
 def _parse_used_weight(headers: httpx.Headers) -> int | None:
@@ -215,13 +242,21 @@ class MarketHttpProxy:
         kwargs: dict[str, Any] = {
             "timeout": timeout or DEFAULT_TIMEOUT,
             "headers": DEFAULT_HEADERS,
-            "follow_redirects": True,
+            # Public Binance APIs must not follow redirects (SSRF via hijacked proxy).
+            "follow_redirects": False,
             # Proxy is resolved explicitly; never inherit env (avoids SOCKS ImportError).
             "trust_env": False,
         }
         if safe_proxy:
             kwargs["proxy"] = safe_proxy
-        self._client = client or httpx.AsyncClient(**kwargs)
+        try:
+            self._client = client or httpx.AsyncClient(**kwargs)
+        except (ValueError, TypeError) as exc:
+            redacted = redact_proxy_url(safe_proxy)
+            raise ProxyConfigError(
+                f"proxy_client_init_failed:{redacted}",
+                redacted=redacted,
+            ) from exc
 
     @classmethod
     def from_exchange_conf(cls, exchange_conf: dict[str, Any] | None = None) -> MarketHttpProxy:
@@ -231,18 +266,33 @@ class MarketHttpProxy:
     def proxy_url(self) -> str | None:
         return self._proxy_url
 
+    @property
+    def is_closed(self) -> bool:
+        return bool(getattr(self._client, "is_closed", False))
+
     async def get_json(
         self,
         url: str,
         *,
         params: dict[str, Any] | None = None,
     ) -> tuple[Any, dict[str, str]]:
+        if self.is_closed:
+            raise UpstreamError("proxy_client_closed", status_code=503)
         try:
             response = await self._client.get(url, params=params)
         except httpx.TimeoutException as exc:
-            raise UpstreamError(f"timeout: {exc}") from exc
+            raise UpstreamError("timeout") from exc
         except httpx.HTTPError as exc:
-            raise UpstreamError(f"http_error: {exc}") from exc
+            # Never forward raw exception text (may include proxy host/credentials).
+            raise UpstreamError("http_error") from exc
+        except RuntimeError as exc:
+            raise UpstreamError("proxy_client_closed", status_code=503) from exc
+        except ValueError as exc:
+            redacted = redact_proxy_url(self._proxy_url)
+            raise ProxyConfigError(
+                f"proxy_request_failed:{redacted}",
+                redacted=redacted,
+            ) from exc
 
         header_map = {k: v for k, v in response.headers.items()}
         used_weight = _parse_used_weight(response.headers)
@@ -269,7 +319,7 @@ class MarketHttpProxy:
             raise UpstreamError("invalid_json", headers=header_map) from exc
 
     async def aclose(self) -> None:
-        if self._owns_client:
+        if self._owns_client and not self.is_closed:
             await self._client.aclose()
 
 
@@ -286,7 +336,7 @@ def get_shared_proxy(exchange_conf: dict[str, Any] | None = None) -> MarketHttpP
     key = proxy_url or ""
     with _proxy_lock:
         existing = _proxy_registry.get(key)
-        if existing is not None:
+        if existing is not None and not existing.is_closed:
             return existing
         proxy = MarketHttpProxy(proxy_url=proxy_url)
         _proxy_registry[key] = proxy

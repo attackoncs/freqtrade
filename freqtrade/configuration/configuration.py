@@ -146,6 +146,9 @@ class Configuration:
         if config["runmode"] not in TRADE_MODES:
             return
 
+        # config_files also contains nested includes, which are not switch write targets.
+        config["_config_roots"] = list(self.args.get("config") or [])
+
         if config.get("dry_run", False):
             logger.info("Dry run is enabled")
             if config.get("db_url") in [None, constants.DEFAULT_DB_PROD_URL]:

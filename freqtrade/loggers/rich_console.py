@@ -1,3 +1,4 @@
+import os
 import sys
 from shutil import get_terminal_size
 
@@ -19,4 +20,11 @@ def console_width() -> int | None:
 def get_rich_console(**kwargs) -> Console:
     """Get a rich console with default settings"""
     kwargs["width"] = kwargs.get("width", console_width())
+    # Under pytest on dumb terminals, pass an explicit height alongside width=200 so Rich
+    # honors width without forcing color_system=None on real TTYs.
+    if any(module in ["pytest", "ipykernel"] for module in sys.modules):
+        if os.environ.get("TERM") == "dumb":
+            kwargs.setdefault("force_terminal", False)
+        else:
+            kwargs.setdefault("height", 25)
     return Console(**kwargs)

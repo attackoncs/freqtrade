@@ -113,10 +113,12 @@ async def lifespan(app: FastAPI):
     try:
         from freqtrade.rpc.api_server.market_browser.cache import clear_all_caches
         from freqtrade.rpc.api_server.market_browser.proxy import aclose_shared_proxies
+        from freqtrade.rpc.api_server.market_browser.rate_limit import binance_limiter
         from freqtrade.rpc.api_server.market_browser.service import clear_service_cache
 
         await clear_all_caches()
         await aclose_shared_proxies()
+        await binance_limiter.reset_all()
         clear_service_cache()
     except Exception:
         logger.debug("Market browser shutdown cleanup failed", exc_info=True)

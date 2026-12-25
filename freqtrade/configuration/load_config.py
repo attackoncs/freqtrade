@@ -74,11 +74,16 @@ def load_config_file(path: str) -> dict[str, Any]:
 
 
 def load_from_files(
-    files: list[str], base_path: Path | None = None, level: int = 0
+    files: list[str],
+    base_path: Path | None = None,
+    level: int = 0,
+    *,
+    first_config: Config | None = None,
 ) -> dict[str, Any]:
     """
     Recursively load configuration files if specified.
     Sub-files are assumed to be relative to the initial config.
+    first_config allows previewing a primary file change without writing it.
     """
     config: Config = {}
     if level > 5:
@@ -98,7 +103,11 @@ def load_from_files(
             # Prepend basepath to allow for relative assignments
             file = base_path / file
 
-        config_tmp = load_config_file(str(file))
+        if first_config is not None:
+            config_tmp = deepcopy(first_config)
+            first_config = None
+        else:
+            config_tmp = load_config_file(str(file))
         if "add_config_files" in config_tmp:
             config_sub = load_from_files(
                 config_tmp["add_config_files"], file.resolve().parent, level + 1
